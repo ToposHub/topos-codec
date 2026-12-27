@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import struct
 import zlib
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 META_MAGIC = b"TPCD"
 META_VERSION = 1
@@ -120,8 +120,16 @@ def decode_topos_meta(payload: bytes) -> Dict[str, Any]:
         raise ToposMetaError("CRC 不符")
     vendor_start = _FIXED_LEN
     label_start = vendor_start + vendor_len
+    try:
+        # AUD-32307：非法 UTF-8 字节（写端缺陷或手工构造）须走
+        # ToposMetaError——与 C 侧 MALFORMED 同语义，击穿"任何失败一律
+        # 降级"契约的 UnicodeDecodeError 不允许逃出本模块。
+        vendor = payload[vendor_start:label_start].decode("utf-8")
+        label = payload[label_start:label_start + label_len].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ToposMetaError(f"vendor/label 非法 UTF-8: {exc}") from exc
     return {
         "tier_id": int(tier_id),
-        "vendor": payload[vendor_start:label_start].decode("utf-8"),
-        "label": payload[label_start:label_start + label_len].decode("utf-8"),
+        "vendor": vendor,
+        "label": label,
     }

@@ -234,12 +234,18 @@ static void test_param_validation(void)
     p.src = NULL;
     MT_CHECK_EQ_I64(tc_convert_packed_rgb(&p), TC_ERR_INVALID_ARGUMENT);
     p = base_params(src, y, u, v, NULL);
+    p.y_stride = 1u;
+    MT_CHECK_EQ_I64(tc_convert_packed_rgb(&p), TC_ERR_INVALID_ARGUMENT);
+    p.y_stride = 0u;
+    p.u_stride = 1u;
+    MT_CHECK_EQ_I64(tc_convert_packed_rgb(&p), TC_ERR_INVALID_ARGUMENT);
+    p.u_stride = 0u;
     p.src_stride = 1u; /* 小于行宽 */
     MT_CHECK_EQ_I64(tc_convert_packed_rgb(&p), TC_ERR_INVALID_ARGUMENT);
 }
 
 
-/* P-速③b：AVX2 内核 vs 标量逐位奇偶校验（u8 输入族全格式 × 全模式 ×
+/* P-速③b：AVX2 内核 vs 标量逐位奇偶校验（u8/u16 输入族全格式 × 全模式 ×
  * 奇偶宽 × 位深/范围/alpha 变体）。强制切换经 tc_dev_cvt_simd_set；
  * 结束恢复自动。真正 oracle 仍是 Python numpy 参考测试（本机 AVX2 上
  * 自动走新内核）。 */
@@ -249,7 +255,8 @@ static void test_avx2_scalar_parity(void)
     if (!tc_cvt_have_avx2()) { return; }
 
     static const uint32_t kFormats[] = {
-        TOPOS_CVT_BGR24, TOPOS_CVT_RGB24, TOPOS_CVT_BGRA32, TOPOS_CVT_RGBA32
+        TOPOS_CVT_BGR24, TOPOS_CVT_RGB24, TOPOS_CVT_BGRA32, TOPOS_CVT_RGBA32,
+        TOPOS_CVT_BGR48, TOPOS_CVT_RGB48, TOPOS_CVT_BGRA64, TOPOS_CVT_RGBA64
     };
     static const uint32_t kWidths[] = { 34u, 33u, 40u, 8u, 1u };
     static const uint32_t kModes[] = {
@@ -260,7 +267,7 @@ static void test_avx2_scalar_parity(void)
     };
 
     /* 确定性数据：全值域扫描 + LCG 混合 + rint 边界值（x.5 触发器） */
-    uint8_t src[40 * 9 * 4];
+    uint8_t src[(40 * 8 + 3) * 9];
     {
         uint32_t st = 12345u;
         for (uint32_t i = 0; i < sizeof(src); ++i) {
@@ -278,7 +285,7 @@ static void test_avx2_scalar_parity(void)
     }
 
     uint32_t cases = 0, diffs = 0;
-    for (uint32_t fi = 0; fi < 4u; ++fi) {
+    for (uint32_t fi = 0; fi < sizeof(kFormats) / sizeof(kFormats[0]); ++fi) {
         const uint32_t fmt = kFormats[fi];
         for (uint32_t wi = 0; wi < 5u; ++wi) {
             const uint32_t w = kWidths[wi];
@@ -305,7 +312,11 @@ static void test_avx2_scalar_parity(void)
                             p.src = src;
                             p.y_out = y0; p.u_out = u0; p.v_out = v0;
                             p.a_out = a_off ? a0 : NULL;
-                            p.alpha_shift = 4u;
+                            if (wi == 0u) {
+                                p.src_stride = 40u * 8u + 3u; /* unaligned padded rows */
+                            }
+                            p.alpha_opaque = wi == 3u;
+                            p.alpha_shift = wi == 1u ? 15u : (wi % 3u) * 2u + (fi % 3u);
                             p.max_workers = 1u;
 
                             tc_dev_cvt_simd_set(0);
@@ -316,10 +327,12 @@ static void test_avx2_scalar_parity(void)
                             MT_CHECK_EQ_I64(tc_convert_packed_rgb(&p), TC_OK);
                             tc_dev_cvt_simd_set(-1);
                             ++cases;
-                            if (memcmp(y0, y1, sizeof(y0)) != 0 ||
-                                memcmp(u0, u1, sizeof(u0)) != 0 ||
-                                memcmp(v0, v1, sizeof(v0)) != 0) { ++diffs; }
-                            if (a_off && memcmp(a0, a1, sizeof(a0)) != 0) {
+                            const size_t plane = w * 9u * sizeof(uint16_t);
+                            const size_t chroma = (mi == 0u ? cw : w) * 9u * sizeof(uint16_t);
+                            if (memcmp(y0, y1, plane) != 0 ||
+                                memcmp(u0, u1, chroma) != 0 ||
+                                memcmp(v0, v1, chroma) != 0) { ++diffs; }
+                            if (a_off && memcmp(a0, a1, plane) != 0) {
                                 ++diffs;
                             }
                         }
@@ -333,6 +346,43 @@ static void test_avx2_scalar_parity(void)
 #endif
 }
 
+static void test_yuv420p8_to_422p10(void)
+{
+    enum { width = 34, height = 4, chroma_width = width / 2 };
+    uint8_t y[width * height], u[chroma_width * 2], v[chroma_width * 2];
+    uint16_t y10[width * height], u10[chroma_width * height], v10[chroma_width * height];
+    const uint8_t* source[] = {y, u, v};
+    uint16_t* target[] = {y10, u10, v10};
+    for (int x = 0; x < width * height; ++x) {
+        y[x] = (uint8_t)(x + 16);
+    }
+    for (int x = 0; x < chroma_width; ++x) {
+        u[x] = (uint8_t)(16 + x);
+        u[chroma_width + x] = (uint8_t)(240 - 2 * x);
+        v[x] = u[chroma_width + x];
+        v[chroma_width + x] = u[x];
+    }
+
+    for (int mode = 0; mode <= 1; ++mode) {
+        tc_dev_cvt_simd_set(mode);
+        MT_CHECK_EQ_I64(tc_convert_yuv420p8_to_422p10(width, height, source, target), TC_OK);
+        for (int x = 0; x < width * height; ++x) {
+            MT_CHECK_EQ_U64(y10[x], 4u * y[x]);
+        }
+        for (int x = 0; x < chroma_width; ++x) {
+            const unsigned a = u[x], b = u[chroma_width + x];
+            const unsigned expected[] = {4u * a, 3u * a + b, a + 3u * b, 4u * b};
+            for (int row = 0; row < height; ++row) {
+                MT_CHECK_EQ_U64(u10[row * chroma_width + x], expected[row]);
+                MT_CHECK_EQ_U64(v10[row * chroma_width + x], expected[height - row - 1]);
+            }
+        }
+    }
+    tc_dev_cvt_simd_set(-1);
+    MT_CHECK_EQ_I64(tc_convert_yuv420p8_to_422p10(width - 1, height, source, target),
+                    TC_ERR_INVALID_ARGUMENT);
+}
+
 int main(void)
 {
     test_known_values();
@@ -341,5 +391,6 @@ int main(void)
     test_worker_parity_and_odd();
     test_odd_width_and_stride();
     test_param_validation();
+    test_yuv420p8_to_422p10();
     MT_MAIN_RETURN();
 }

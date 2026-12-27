@@ -19,6 +19,38 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+
+/* Immutable table for a validated compact color depth. */
+const uint16_t* tci_float_inverse_lut(uint8_t depth, uint32_t idsc_flags);
+
+/* IEEE binary32 bits to IEEE binary16, with round-to-nearest-even independent
+ * of the host floating-point environment. Preserve the high NaN payload bits. */
+static inline uint16_t tci_f32_to_half(const uint8_t* sample)
+{
+    uint32_t bits;
+    memcpy(&bits, sample, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const uint32_t exp = (bits >> 23) & 0xFFu;
+    const uint32_t mantissa = bits & 0x7FFFFFu;
+    if (exp >= 143u) {
+        uint32_t payload = 0;
+        if (exp == 255u && mantissa != 0u) {
+            payload = mantissa >> 13;
+            if (payload == 0u) { payload = 1u; }
+        }
+        return (uint16_t)(sign | 0x7C00u | payload);
+    }
+    if (exp >= 113u) {
+        const uint32_t rounded = (mantissa + 0xFFFu + ((mantissa >> 13) & 1u)) >> 13;
+        return (uint16_t)(sign | (((exp - 112u) << 10) + rounded));
+    }
+    if (exp < 102u) { return (uint16_t)sign; }
+    const uint32_t significand = mantissa | 0x800000u;
+    const uint32_t shift = 126u - exp;
+    const uint32_t bias = (1u << (shift - 1u)) - 1u;
+    return (uint16_t)(sign | ((significand + bias + ((significand >> shift) & 1u)) >> shift));
+}
 
 /* 单元素映射（规范参考实现；golden 向量见 test_half_map.c / spec §15） */
 static inline uint16_t tci_half_to_code(uint16_t h)

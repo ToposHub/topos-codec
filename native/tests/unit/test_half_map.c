@@ -181,8 +181,8 @@ static void mut_profile_xq(topos_image_idsc* p) { p->image_profile = TC_IMG_PROF
 static void mut_uint(topos_image_idsc* p) { p->sample_kind = TC_IMG_SAMPLE_KIND_UINT; }
 static void mut_yuv(topos_image_idsc* p) { p->channel_model = TC_IMG_CHANNEL_MODEL_YUV; }
 static void mut_422(topos_image_idsc* p) { p->subsampling = 1u; }
-static void mut_kind2(topos_image_idsc* p) { p->sample_kind = 2u; }
-static void mut_profile5(topos_image_idsc* p) { p->image_profile = 5u; }
+static void mut_kind3(topos_image_idsc* p) { p->sample_kind = 3u; }
+static void mut_profile6(topos_image_idsc* p) { p->image_profile = 6u; }
 
 static void test_idsc_rules(void)
 {
@@ -197,8 +197,8 @@ static void test_idsc_rules(void)
         { "UINT with profile4", mut_uint, TC_IMG_ERR_CHUNK_CONFLICT },
         { "YUV model", mut_yuv, TC_IMG_ERR_CHUNK_CONFLICT },
         { "subsampling 422", mut_422, TC_IMG_ERR_CHUNK_CONFLICT },
-        { "sample_kind=2 reserved", mut_kind2, TC_ERR_UNSUPPORTED_VERSION },
-        { "profile=5 reserved", mut_profile5, TC_ERR_UNSUPPORTED_PROFILE },
+        { "sample_kind=3 reserved", mut_kind3, TC_ERR_UNSUPPORTED_VERSION },
+        { "profile=6 reserved", mut_profile6, TC_ERR_UNSUPPORTED_PROFILE },
     };
     for (size_t i = 0; i < sizeof(kCases) / sizeof(kCases[0]); ++i) {
         half_idsc_base(&s);

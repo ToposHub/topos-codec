@@ -17,10 +17,9 @@ bpp 取紧端 × 0.98 × 0.95（proxy 2.22×/lt 1.44×/standard 1.41×/hq 1.24×
 （实测已占 ProRes 81–84%，无重标定必要）。导出需精确体积控制时用 P1
 预算接口（``max_file_bytes``/``max_video_bytes``，本表只是静态默认）。
 **图片编码档位注册表**（产品化计划 M0/E3，``TOPOS_IMAGE_TIERS``）——
-全 22 档（整数 422/444 六档 + 浮点四档 ADR-C057 + RAW 十二档 TRAW
-批 0~5）的 display name ↔ tier id ↔ TMET label ↔ CLI ``--tier`` id
+整数 422/444 六档、TOPOS FLOAT 五档、HALF 四档和 RAW 十二档的 display name ↔ tier id ↔ TMET label ↔ CLI ``--tier`` id
 单一映射（命名规则总纲 N-7 单一注册表，
-``docs/float_toos_and_raw_productization_plan_2026-09-21.md`` §2.1）；
+``docs/plans/image/float_toos_and_raw_productization_plan_2026-09-21.md`` §2.1）；
 应用侧档位选择面（图像序列/Quick Export/TMET 写入）一律从这里取名，
 不再各持硬编码字串表。
 
@@ -120,12 +119,6 @@ class ToposProfileTier:
         return max(1, int(round(self.target_bpp * width * height / 8.0)))
 
 
-def _bpp_from_mb_s(mid_mb_s: float) -> float:
-    """1080p25 参考数据率（MB/s）中值 → bits-per-pixel。"""
-    bits_per_frame = mid_mb_s * 1024.0 * 1024.0 * 8.0
-    return bits_per_frame / (1920.0 * 1080.0 * 25.0)
-
-
 # 六档定义（顺序 = 计划 §2.1 表序）。reference 区间取中值定标 bpp。
 TOPOS_PROFILE_TIERS: Dict[str, ToposProfileTier] = {
     t.tier_id: t
@@ -148,7 +141,7 @@ TOPOS_PROFILE_TIERS: Dict[str, ToposProfileTier] = {
             reference_mb_per_s=(1.7, 2.3),
             alpha_budget_ratio=0.20, alpha_hard_cap=0.25,
             # 2026-09-21 边缘均衡矩阵战役：422 视频档 flat(0)→id=4
-            # （锯齿诊断 docs/topos_edge_jag_diagnosis_2026-09-21.md：
+            # （锯齿诊断 docs/codec/topos_edge_jag_diagnosis_2026-09-21.md：
             #   同尺寸边缘 +0.5~0.7 dB、全帧 +0.1~0.3、色度持平、速度
             #   持平；A/B 见 bench_out/edge_jag/variants/）。仅限
             #   YUV422 10-bit profile3 域，编码器域外自动回退 flat。
@@ -533,15 +526,15 @@ def topos_capability_summary() -> Dict[str, dict]:
 # ============================================================================
 #
 # **命名规则总纲**（全产品线统一，原文见
-# docs/float_toos_and_raw_productization_plan_2026-09-21.md §2.1，已落两份
+# docs/plans/image/float_toos_and_raw_productization_plan_2026-09-21.md §2.1，已落两份
 # 白皮书"命名规则"章节）：
 #
 #   N-1 家族前缀     视频线 `Topos`（大写，MOV 容器）；图片线 `toos`（小写，
 #                    `.toos` 文件）
 #   N-4 图片整数档   `toos <Quality> <bd>bit`，Quality ∈ {Low, Medium, High,
 #                    Ultra}
-#   N-5 图片浮点档   `toos <Quality> <bd>bit float`（HALF 域；未来 32-bit
-#                    档仅换位深数字，规则不变）
+#   N-5 图片浮点档   TOPOS FLOAT 五档使用完整标签，HALF 沿用
+#                    `toos <Quality> <bd>bit float`。
 #   N-6 图片 RAW 档  文件内显示名/TMET `toos RAW <bd>bit <N>:1`（小写家族
 #                    前缀、位深无连字符）；规格文档/白皮书层一律用 N-3 带
 #                    连字符形式 `Topos RAW <bd>-bit <N>:1`
@@ -559,11 +552,12 @@ TOPOS_IMAGE_PF_GBR = 2
 TOPOS_IMAGE_PF_CFA = 3
 
 # IDSC image_profile（色彩模式类名）：0=Preview(YUV422)、1=HQ(GBR)、
-# 3=RAW(TRAW，2026-09-13 由 reserved 改派)、4=HALF(float16，spec §15)
+# 3=RAW(TRAW)、4=HALF(float16，spec §15)、5=TOPOS FLOAT
 TOPOS_IMAGE_PROFILE_PREVIEW = 0
 TOPOS_IMAGE_PROFILE_HQ = 1
 TOPOS_IMAGE_PROFILE_RAW = 3
 TOPOS_IMAGE_PROFILE_HALF = 4
+TOPOS_IMAGE_PROFILE_FLOAT = 5
 
 # 应用侧像素格式注册名（ffmpeg 风格名；编码器 ``_parse_topos_pix_fmt`` /
 # 媒体源 PIXEL_FORMATS 同域解析）
@@ -573,13 +567,13 @@ _IMAGE_TIER_PIX_FMT = {
     (TOPOS_IMAGE_PF_GBR, 10, "int"): "gbrp10le",
     (TOPOS_IMAGE_PF_GBR, 12, "int"): "gbrp12le",
     (TOPOS_IMAGE_PF_GBR, 16, "float"): "gbrph16le",
+    # The application always supplies linear floating-point pixels. These
+    # depths describe storage codes, not a conversion in the compositor.
+    (TOPOS_IMAGE_PF_GBR, 10, "companded"): "gbrph16le",
+    (TOPOS_IMAGE_PF_GBR, 12, "companded"): "gbrph16le",
     (TOPOS_IMAGE_PF_CFA, 12, "int"): "topos_cfa12le",
     (TOPOS_IMAGE_PF_CFA, 16, "int"): "topos_cfa16le",
 }
-
-# 浮点/RAW 档位名中的名义比率（定位标签，CQ 语义——体积随内容浮动，
-# plan §1.1.1；UI 副行只显示标称数据率不承诺精确比率）
-TRAW_RATIO_NOMINAL = (2, 4, 6, 8, 12, 16)
 
 
 @dataclass(frozen=True)
@@ -596,16 +590,15 @@ class ToposImageTier:
     tier_id: str                 # '422-low' | 'float-high' | 'raw12-4' …
     label: str                   # 规格名（N-3/N-4/N-5；manifest 同文）
     family: str                  # 'int422' | 'int444' | 'float' | 'raw'
-    image_profile: int           # IDSC image_profile（0/1/3/4）
+    image_profile: int           # IDSC image_profile（0/1/3/4/5）
     pixel_format: int            # IDSC pixel_format（0/2/3）
     bit_depth: int               # 10/12/16
     qmatrix: int                 # 0=flat / 1=Standard / 3=422 Low Compact
     qp: int                      # 质量锚（CQ 语义；0..95 域）
-    sample_kind: str = "int"     # 'int' | 'float'（HALF 域）
-    # TMET tier_id（0 = 不入质量阶梯——444/RAW 家族；读端展示回退
-    # image_profile 类名，与 image_cli tier_meta_id_by_params 同值）
+    sample_kind: str = "int"     # 'int' | 'float' (HALF) | 'companded'
+    # TMET tier_id=0 的 444、RAW、TOPOS FLOAT 优先使用完整标签。
     tm_tier_id: int = 0
-    # 1080p 锚点单帧体积（MB；整数档 = manifest 实测锚，浮点档 = spec
+    # 1080p 单帧体积（MB；整数及 FLOAT 取实测均值，HALF 见 spec
     # §15.3 三素材均值，RAW 档 = 名义比率反推的定位锚）
     anchor_mb_per_frame_1080p: Optional[float] = None
     default: bool = False        # 无显式档位时的家族默认（raw12-4/raw16-4）
@@ -615,6 +608,17 @@ class ToposImageTier:
         """应用侧像素格式注册名（tier 参数 → _IMAGE_TIER_PIX_FMT）。"""
         return _IMAGE_TIER_PIX_FMT[(self.pixel_format, self.bit_depth,
                                     self.sample_kind)]
+
+    @property
+    def supports_alpha(self) -> bool:
+        """Whether the image encoder can preserve a fourth channel for this tier."""
+        return self.family in ("int422", "int444") or self.sample_kind == "companded"
+
+    def delivery_pix_fmt(self, *, has_alpha: bool) -> str:
+        """FLOAT uses a linear half-float interface even at 10/12-bit storage depths."""
+        if has_alpha and self.sample_kind == "companded":
+            return "topos_gbraph16a16"
+        return self.pix_fmt
 
     @property
     def ratio_nominal(self) -> Optional[int]:
@@ -634,6 +638,8 @@ class ToposImageTier:
         if self.family == "int422":
             quality = self.tier_id.split("-", 1)[1].capitalize()
             return f"toos {quality} {self.bit_depth}bit"
+        if self.sample_kind == "companded":
+            return self.label
         if self.family == "float":
             quality = self.tier_id.split("-", 1)[1].capitalize()
             return f"toos {quality} {self.bit_depth}bit float"
@@ -648,7 +654,7 @@ class ToposImageTier:
 # 交叉钉住两侧一致）
 TOPOS_IMAGE_TIER_IDS = {"low": 1, "medium": 2, "high": 3, "ultra": 4}
 
-# 22 档全表（顺序 = CLI kTierPresets / manifest 序；UI 展示序用
+# 图片预设全表（顺序 = CLI kTierPresets / manifest 序；UI 展示序用
 # available_topos_image_tiers() 的分组排序）。
 TOPOS_IMAGE_TIERS: Dict[str, ToposImageTier] = {
     t.tier_id: t
@@ -680,6 +686,33 @@ TOPOS_IMAGE_TIERS: Dict[str, ToposImageTier] = {
             tier_id="444-ultra", label="Topos 444 Ultra", family="int444",
             image_profile=1, pixel_format=2, bit_depth=10, qmatrix=0, qp=58,
             anchor_mb_per_frame_1080p=3.40),
+        # TOPOS FLOAT encodes scene-linear samples. Only the codec applies
+        # companding. TMET carries the exact display label and tier ID zero.
+        ToposImageTier(
+            tier_id="float-proxy", label="TOPOS FLOAT Proxy", family="float",
+            image_profile=TOPOS_IMAGE_PROFILE_FLOAT, pixel_format=2, bit_depth=10,
+            qmatrix=0, qp=76, sample_kind="companded",
+            anchor_mb_per_frame_1080p=0.50),
+        ToposImageTier(
+            tier_id="float-lt", label="TOPOS FLOAT LT", family="float",
+            image_profile=TOPOS_IMAGE_PROFILE_FLOAT, pixel_format=2, bit_depth=10,
+            qmatrix=0, qp=72, sample_kind="companded",
+            anchor_mb_per_frame_1080p=0.96),
+        ToposImageTier(
+            tier_id="float-standard", label="TOPOS FLOAT", family="float",
+            image_profile=TOPOS_IMAGE_PROFILE_FLOAT, pixel_format=2, bit_depth=12,
+            qmatrix=0, qp=72, sample_kind="companded",
+            anchor_mb_per_frame_1080p=1.58, default=True),
+        ToposImageTier(
+            tier_id="float-hq", label="TOPOS FLOAT HQ", family="float",
+            image_profile=TOPOS_IMAGE_PROFILE_FLOAT, pixel_format=2, bit_depth=12,
+            qmatrix=0, qp=67, sample_kind="companded",
+            anchor_mb_per_frame_1080p=2.46),
+        ToposImageTier(
+            tier_id="float-xq", label="TOPOS FLOAT XQ", family="float",
+            image_profile=TOPOS_IMAGE_PROFILE_FLOAT, pixel_format=2, bit_depth=12,
+            qmatrix=0, qp=64, sample_kind="companded",
+            anchor_mb_per_frame_1080p=3.03),
         # —— 浮点四档（v1.8 ADR-C057：GBR444 float16，pf2/bd16/profile4
         # + qm0 + linear；与整数阶梯共用 Low..Ultra tier id 1..4，浮点域
         # 由 IDSC sample_kind=HALF 自描述。锚点 = spec §15.3 三素材均值：
@@ -763,6 +796,7 @@ TOPOS_IMAGE_TIERS: Dict[str, ToposImageTier] = {
 AVAILABLE_TOPOS_IMAGE_TIERS: Tuple[str, ...] = (
     "422-low", "422-medium", "422-high", "422-ultra",
     "444-high", "444-ultra",
+    "float-proxy", "float-lt", "float-standard", "float-hq", "float-xq",
     "float-low", "float-medium", "float-high", "float-ultra",
     "raw12-2", "raw12-4", "raw12-6", "raw12-8", "raw12-12", "raw12-16",
     "raw16-2", "raw16-4", "raw16-6", "raw16-8", "raw16-12", "raw16-16",
@@ -788,12 +822,17 @@ def get_topos_image_tier_or_none(tier_id: Optional[str]) -> Optional[ToposImageT
 
 
 def available_topos_image_tiers() -> List[ToposImageTier]:
-    """全部图片档位（UI 分组展示序）。"""
+    """All registered presets, including explicitly named HALF presets."""
     return [TOPOS_IMAGE_TIERS[t] for t in AVAILABLE_TOPOS_IMAGE_TIERS]
 
 
+def selectable_topos_image_tiers() -> List[ToposImageTier]:
+    """Show the five TOPOS FLOAT presets. Keep HALF IDs in the codec registry."""
+    return [tier for tier in available_topos_image_tiers() if tier.sample_kind != "float"]
+
+
 def default_topos_image_tier_id(family: str = "int422") -> str:
-    """家族默认档：整数 422-ultra（CLI 无 --tier 默认）、raw12-4/raw16-4。"""
+    """Family default. The overall default remains 422-ultra."""
     for t in TOPOS_IMAGE_TIERS.values():
         if t.family == family and t.default:
             return t.tier_id

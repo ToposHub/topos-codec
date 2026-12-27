@@ -62,22 +62,64 @@ import os
 import queue
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-try:  # POSIX 目录锁；Windows 降级为无锁提交（见 _sequence_commit_lock）
+if TYPE_CHECKING:
+    import ctypes
+
+    from .topos_binding import ToposMovieSummary
+
+try:  # POSIX 目录锁，Windows 使用 msvcrt 文件锁（见 _sequence_commit_lock）
     import fcntl
     _HAS_FCNTL = True
 except ImportError:  # pragma: no cover - 平台分支
     fcntl = None
     _HAS_FCNTL = False
 
+try:  # Windows 建议锁（W01：AUD-33401 活性锁/提交锁的 Windows 原语）
+    import msvcrt
+    _HAS_MSVCRT = hasattr(msvcrt, "LK_NBLCK")
+except ImportError:  # pragma: no cover - 平台分支
+    msvcrt = None
+    _HAS_MSVCRT = False
+
+
+def _lock_nonblocking(fd: int) -> None:
+    """对 fd 取排它建议锁（非阻塞；失败抛 OSError）。
+
+    flock 优先（POSIX 全文件锁）；Windows 用 msvcrt.locking 锁首字节
+    区域（专用锁文件上与整文件锁语义等价；fd 须以 O_BINARY 打开）。
+    """
+    if _HAS_FCNTL:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    elif _HAS_MSVCRT:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        raise OSError("no advisory lock primitive on this platform")
+
+
+def _unlock(fd: int) -> None:
+    """释放 _lock_nonblocking 取得的锁（尽力而为）。"""
+    if _HAS_FCNTL:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    elif _HAS_MSVCRT:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+def _lock_supported() -> bool:
+    return _HAS_FCNTL or _HAS_MSVCRT
+
 #: 同进程内正在执行提交的暂存目录（N01：同 pid 时区分"活提交"与
 #: "本进程内中断/回滚未完成的事务"——后者允许被同进程的下一次导出恢复）。
 _SEQ_COMMIT_IN_FLIGHT: "set[str]" = set()
 _SEQ_COMMIT_IN_FLIGHT_LOCK = threading.Lock()
+_SEQ_PUBLISH_FALLBACK_LOCK = threading.Lock()
 
 import numpy as np
 
@@ -106,7 +148,14 @@ from .topos_binding import (
     ToposCodecError,
 )
 from .slice_threads_policy import SLICE_THREADS_POLICY
-from .topos_rate_control import ToposRateFeedback
+from .topos_rate_control import (
+    LUMA_ACTIVITY_COLUMN_STEP,
+    LUMA_ACTIVITY_EPSILON,
+    LUMA_ACTIVITY_KEY,
+    LUMA_ACTIVITY_ROW_STEP,
+    ToposRateFeedback,
+)
+from ._buffers import PooledPixelBuffer
 from .topos_profiles import (
     TOPOS_DEFAULT_ALPHA_BIT_DEPTH,
     TOPOS_DEFAULT_ALPHA_MODE,
@@ -119,6 +168,10 @@ from .topos_profiles import (
 )
 
 logger = logging.getLogger(__name__)
+
+# AUD-33403: abort 路径等待转换工人的轮数（每轮哨兵重投 + join(2s)）。
+# 8 轮 ≈ 16s 上限；仍不退出则保留共享对象引用，不置 None。
+_PIPELINE_DISCARD_JOIN_ROUNDS = 8
 
 # H.273 对齐码表（bitstream_spec §A.7；与 topos_source 解码侧逆向映射同源）
 _PRIMARIES_CODES = TOPOS_PRIMARIES_CODES
@@ -444,6 +497,10 @@ def _default_slice_rows(config: Any) -> int:
     return 4 if is_444_family else 8
 
 
+class ToposPacketCopyUnsupported(ValueError):
+    """A valid source or output setting requires rendering or encoding."""
+
+
 class ToposVideoEncoder:
     """Topos Video Codec 编码器（duck-type FFmpegVideoEncoder）。"""
 
@@ -465,6 +522,14 @@ class ToposVideoEncoder:
             raise ValueError(
                 f"Topos encoder: unsupported container_mode={container_mode!r}"
             )
+        # AUD-33402：基类构造显式接受 container_mode="image_sequence"，
+        # 但 _image_tier 此前仅由子类 ToposImageSequenceEncoder 在
+        # super().__init__() 之前赋值——直接构造基类并以该模式运行时，
+        # _write_image_packet 首帧引用未定义属性即 AttributeError（被
+        # _encode_prepared 包装成不可读的 "Topos encode error"）。子类
+        # 已提前赋值，故仅在缺失时补 None（不能无条件覆盖子类值）。
+        if not hasattr(self, "_image_tier"):
+            self._image_tier = None
         # v1.5 tmcd 起始时码（plan §2.7；sequence format_settings 透传）。
         # 有则写、无则不写（零字节变化）；mov 容器 + 帧率在标称白名单内
         # 才落轨，解析/校验失败降级为不写（时码是元数据，不阻塞交付）。
@@ -477,12 +542,17 @@ class ToposVideoEncoder:
         # 取消/失败只清暂存，绝不触碰用户已有文件。
         # N02：目录按实例唯一（mkdtemp），同目标并发导出互不覆盖暂存。
         self._image_sequence_tmp_dir: "str | None" = None
+        # AUD-33401：暂存目录内的常驻活性锁 fd（flock 心跳文件）——
+        # 锁被持有即属主存活，与 PID 复用/跨主机场景无关。None = 未持有
+        # （未开序列模式 / 平台无 flock / 暂存已清理）。
+        self._staging_alive_fd: "int | None" = None
         # N01：回滚未完成时置位——唯一备份所在的暂存目录禁止清理，
         # 留待下次对同一目标导出时按事务日志自动恢复。
         self._image_sequence_keep_tmp = False
         self._is_open = False
         self._frame_count = 0
         self._last_pts = 0
+        self._packet_copy = False
         # GOP 分段并行状态（ADR-C050；ctor ip2 块按配置覆盖）
         self._gop_seg = False         # 分段并行开关（仅 ip2 + gop_len>0）
         self._gop_len = 0             # 段长（帧）；0 = 单 GOP 全片
@@ -496,6 +566,7 @@ class ToposVideoEncoder:
         # 导出（前台重负载）建议 min(16, cpu)（= native TC_SLICE_MAX_THREADS
         # 上限；4K 实测 8→16 线程 +39%），后台任务建议 1。
         self._slice_threads = slice_threads
+        self._yuv422p10_buffers: queue.LifoQueue[np.ndarray] = queue.LifoQueue(maxsize=4)
         # M10-3 phase1：带高（块行）。16 曾是默认（单帧并行任务 1080p
         # 15→27、4K 27→51）。T-P1-11 编码阶段矩阵（2026-09-18，
         # bench_out/ai_upgrade/T-P1-11_stage_matrix：4 档位 × 2K/4K ×
@@ -725,6 +796,8 @@ class ToposVideoEncoder:
         self._max_file_bytes = getattr(config, 'max_file_bytes', None)
         self._budget_frames = getattr(config, 'budget_frames', None)
         self._bitrate_bps = getattr(config, 'bitrate', None)
+        self._uhd_ac_deadzone = False
+        self._uhd_proxy_detail = False
         for _fname, _val in (('max_video_bytes', self._max_video_bytes),
                              ('max_file_bytes', self._max_file_bytes),
                              ('budget_frames', self._budget_frames)):
@@ -762,11 +835,11 @@ class ToposVideoEncoder:
         # R1（审计 P1-1 同类）：alpha 位深从 pix_fmt 解析
         # （topos_yuva422p10a{8,10,12,16}），不得硬编码 12——a16 源必须
         # mode1 无损，a8 源不得被当 12-bit 压成近全透明。
+        pix_fmt_name = str(getattr(config, 'pix_fmt', '') or '').strip().lower()
         self._alpha_bit_depth = 0
         self._alpha_mode = 0
         if self._has_alpha:
-            m = _ALPHA_DEPTH_RE.search(
-                str(getattr(config, 'pix_fmt', '') or ''))
+            m = _ALPHA_DEPTH_RE.search(pix_fmt_name)
             depth = int(m.group(1)) if m else TOPOS_DEFAULT_ALPHA_BIT_DEPTH
             if depth not in (8, 10, 12, 16):
                 raise ValueError(
@@ -783,7 +856,6 @@ class ToposVideoEncoder:
         # 12-bit 走 v1.2 枚举（帧头 minor=1），qp 等效偏移由 native 承担。
         # 复验 P0-01：pix_fmt 必须经单一解析表显式匹配——域外名字
         # （如 'totally_invalid'）不再默认 422/10-bit，直接拒绝。
-        pix_fmt_name = str(getattr(config, 'pix_fmt', '') or '')
         parsed_fmt = _parse_topos_pix_fmt(pix_fmt_name)
         if parsed_fmt is None:
             raise ValueError(
@@ -803,6 +875,11 @@ class ToposVideoEncoder:
                 f"10/12/16（v1.2/v1.7 枚举域；批 4 解锁 16-bit 视频/图片档）"
             )
         self._color_full_scale = (1 << self._stream_bit_depth) - 1
+        # Native 16-bit full-scale tokens require Q >= 8. At the smallest
+        # matrix weight (16), effective QP 32 gives Q=8. The codec adds 12
+        # for 16-bit and luma AQ can subtract 4. Constrain automatic searches
+        # and feedback only, leaving explicit fixed-QP encodes untouched.
+        self._rate_qp_min = (24 if self._aq_on else 20) if self._stream_bit_depth == 16 else 0
         # R4.2/R4.3：色度结构（yuv444p → pf=1（v1.3，minor=2）；gbrp/gbrap
         # → pf=2（v1.4，minor=3，G,B,R 平面序 + matrix=0））；pf≠0 几何/转换
         # 按全宽（无下采样）。packed 名字无子采样语义 → pf=0（BGR→YUV422）。
@@ -822,6 +899,18 @@ class ToposVideoEncoder:
                 f"当前 pix_fmt {pix_fmt_name!r} 主位深 "
                 f"{self._stream_bit_depth}，请选择 *p12le 输出"
             )
+        if self._stream_pixel_format == 3:
+            # CFA already consists of four planar channels. Keep its packet and
+            # its per-frame camera data on the same ordered writer thread.
+            self._pipelined = False
+            self._frame_trwm: bytes | None = None
+            self._copy_cfa_planes = os.getenv("TOPOS_CFA_COPY_PLANES") == "1"
+            if self._raw_meta_payload is not None:
+                from .topos_trwm import decode_trwm
+
+                decode_trwm(self._raw_meta_payload)
+        elif self._raw_meta_payload is not None:
+            raise ValueError("TRWM requires a CFA stream")
         if native_profile == 7:
             # M4-R7：TRAW 交叉规则（native 同规则前置拦截）——profile 7 ↔
             # pf=3 CFA 相位平面 + 12/16-bit；bd≥16 须宽域熵 rans2。
@@ -848,8 +937,14 @@ class ToposVideoEncoder:
         # 码流组合冻结为 pf=2 + bd=16 + codec profile 5（image_profile 4 的
         # IDSC 交叉规则）——档位必须 4444；alpha 只允许 mode1（a16 名字），
         # mode2 近似的 8/10/12 码值域语义对 half 域无定义。
+        self._companded_float = getattr(self._image_tier, "sample_kind", None) == "companded"
         self._half_float = pix_fmt_name in ('gbrph16le', 'topos_gbraph16a16')
         if self._half_float:
+            # MOV 的 tpcC 不携带 IDSC.sample_kind，回读会把 HALF 当作无符号整数。
+            if self._container_mode == "mov":
+                raise ValueError(
+                    "Topos encoder: MOV 无法标记 HALF 浮点样本，请使用 .toos 图片序列"
+                )
             if native_profile != 5:
                 raise ValueError(
                     f"Topos encoder: HALF 样本域（{pix_fmt_name!r}）要求 "
@@ -875,8 +970,7 @@ class ToposVideoEncoder:
         # R3：位深来源二分——pix_fmt 显式 a{N} 后缀 = 格式契约（planar 直通/
         # 代理链，超预算不降档）；裸 pix_fmt + has_alpha = 质量旋钮（允许
         # mode2 首帧探测 12→10→8 自适应）。
-        self._alpha_depth_explicit = self._has_alpha and bool(
-            _ALPHA_DEPTH_RE.search(str(getattr(config, 'pix_fmt', '') or '')))
+        self._alpha_depth_explicit = self._has_alpha and parsed_fmt[3] is not None
         # R3：超硬上限策略（record=记录交付[默认] / error=报错 / continue=授权）
         policy = str(getattr(config, 'alpha_budget_policy', 'record')
                      or 'record').strip().lower()
@@ -887,6 +981,15 @@ class ToposVideoEncoder:
                 f"continue=授权交付）"
             )
         self._budget_policy = policy
+        # A lossless a16 payload is independent of the color quantizer and
+        # can exceed the whole profile target. Only explicit delivery limits
+        # should constrain the combined packet in these mastering tiers.
+        self._separate_color_target = (
+            self._container_mode == "mov" and self._alpha_mode == 1
+            and self._tier.tier_id in ("4444", "4444xq")
+            and self._bitrate_bps is None and not _has_budget and self._qp_override is None
+            and os.getenv("TOPOS_DISABLE_ALPHA_COLOR_BUDGET") != "1"
+        )
         self._budget = None                # open() 时初始化（has_alpha 才有）
         self._budget_overrun_warned = False
         self._audio_warned = False
@@ -904,9 +1007,14 @@ class ToposVideoEncoder:
         self._cvt_bufs = None             # (key, planes) 逐帧复用，零分配稳态
         # P1-12：码值域全平面扫描的抽样计数（首帧 + 每 256 帧全检）
         self._frames_domain_checked = 0
+        # AUD-33405: pipelined 模式下多个转换 worker 线程并发执行
+        # _prepare_planes——域检查计数器与一次性告警标志的读改写必须
+        # 串行化（同输入同行为，抽样调度不漂移）。
+        self._domain_stats_lock = threading.Lock()
         self._drop_alpha_warned = False
         self._codec = None
         self._mux = None
+        self._submit_mov_packet: Optional[Callable[[bytes, int, int], None]] = None
         self._mux_close_error: Optional[str] = None  # P1-03：abort 路径可查询
         self._frame_cfg = None
         self._timescale = 24000
@@ -932,14 +1040,30 @@ class ToposVideoEncoder:
         return self._is_open
 
     @property
+    def consumes_planes_synchronously(self) -> bool:
+        """Whether a caller can reuse its plane buffers after encode_frame."""
+        return not (self._pipelined or self._gop_seg)
+
+    @property
+    def uses_luma_activity(self) -> bool:
+        """Whether the synchronous MOV path feeds activity into rate control."""
+        return (self._container_mode == 'mov' and self._gop == 'intra'
+                and self._qp_override is None and self.consumes_planes_synchronously
+                and (self._tier.is_rate_controlled or any(value is not None for value in (
+                    self._bitrate_bps, self._max_video_bytes, self._max_file_bytes))))
+
+    @property
     def tier_id(self) -> str:
         return self._tier.tier_id
 
     # —— 生命周期 ——
 
-    def open(self) -> None:
+    def open(self, *, packet_copy_source: Optional[ToposMovieSummary] = None) -> None:
         if self._is_open:
             return
+        if self._packet_copy:
+            self._packet_copy = False
+            self._temp_path = self._output_path + ".topos-tmp"
 
         if not self._tier.available:
             raise RuntimeError(
@@ -960,7 +1084,7 @@ class ToposVideoEncoder:
             raise RuntimeError(
                 f"Topos encoder: 编码绑定不可用（{e}）——"
                 f"native 库未构建时拒绝导出，不回退其它 codec；"
-                f"构建方式见 native/topos_codec/README.md"
+                f"构建方式见 native/README.md"
             ) from e
 
         if not self._tier.available:  # pragma: no cover - 上面已拦截
@@ -983,7 +1107,7 @@ class ToposVideoEncoder:
         except Exception as e:
             raise RuntimeError(
                 f"Topos encoder: 加载 libtopos_codec 失败（{e}）——"
-                f"不回退其它 codec；先运行 bash native/topos_codec/run_tests.sh"
+                f"不回退其它 codec；先运行 bash native/run_tests.sh"
             ) from e
 
         width = int(self._config.width)
@@ -1005,7 +1129,15 @@ class ToposVideoEncoder:
             from .color_metadata_config import ColorMetadataConfig
             color_metadata = ColorMetadataConfig.sdr()
         try:
-            primaries, transfer, matrix, range_code = _map_color_codes(color_metadata)
+            if self._companded_float:
+                from .topos_float import float_primaries_code
+
+                # The RGB planes are always full-range linear, regardless of the
+                # video's default matrix and transfer. Only the gamut varies.
+                primaries = float_primaries_code(color_metadata.primaries)
+                transfer, matrix, range_code = 8, 0, 1
+            else:
+                primaries, transfer, matrix, range_code = _map_color_codes(color_metadata)
         except ValueError as e:
             if self._native_profile == 7:
                 # M4-R7：TRAW 契约冻结全部色彩码（下方 profile-7 块：transfer
@@ -1022,7 +1154,7 @@ class ToposVideoEncoder:
         elif self._tier.anchor_qp is not None:
             qp = int(self._tier.anchor_qp)
         else:
-            qp = 20
+            qp = max(20, self._rate_qp_min)
         # R3：预算状态（比例常量来自档位声明；累计在 _account_budget）
         self._budget = None
         if self._has_alpha:
@@ -1030,6 +1162,8 @@ class ToposVideoEncoder:
                 'target': float(self._tier.alpha_budget_ratio),
                 'cap': float(self._tier.alpha_hard_cap),
                 'total_alpha': 0, 'total_color': 0,
+                'first_ratio': None, 'peak_ratio': 0.0, 'peak_frame': 0,
+                'video_packet_bytes': 0, 'audio_packet_bytes': 0,
                 'max_err': 0, 'frames': 0,
                 'overrun': False, 'authorized': False, 'adapted': False,
             }
@@ -1056,6 +1190,23 @@ class ToposVideoEncoder:
             self._cfg_fields['range_code'] = 1
             self._cfg_fields['primaries'] = 1
 
+        # Standard/HQ share the Q/8 AC dead zone with UHD Proxy, while
+        # retaining their own bitrate targets and rate feedback gain.
+        tuned_422 = (
+            self._tier.tier_id in ("standard", "hq") and packet_copy_source is None
+            and self._config.pix_fmt == "yuv422p10le"
+            and (self._tier.is_rate_controlled or self._bitrate_bps is not None)
+        )
+        self._uhd_ac_deadzone = (
+            (self._tier.tier_id == "proxy" or tuned_422)
+            and (width, height) == (3840, 2160)
+            and self._is_sdr_422_intra_mov(include_standard_sequence=True)
+            and self._max_video_bytes is None and self._max_file_bytes is None
+            and getattr(self._codec, "_has_capabilities", False)
+            and self._codec.capabilities().encode_ac_deadzone
+        )
+        self._uhd_proxy_detail = self._tier.tier_id == "proxy" and self._uhd_ac_deadzone
+
         # R3：mode2 + 隐式位深（质量旋钮）→ 延迟建 mux：首帧预算探测
         # （12→10→8）定深后再建（mux/tpcC 容器级位深一致性要求文件级定深）。
         self._lazy_mux = (self._has_alpha and self._alpha_mode == 2
@@ -1064,9 +1215,22 @@ class ToposVideoEncoder:
             movie_cfg, fc = self._build_configs(self._alpha_stream_depth)
             self._frame_cfg = fc
             self._movie_cfg = movie_cfg
+            if packet_copy_source is not None:
+                if (self._tier.tier_id == "lt" and movie_cfg.qmatrix_id == 0
+                        and packet_copy_source.qmatrix_id == self._tier.qmatrix_id):
+                    # Keep the original LT matrix in the MOV's sample description.
+                    movie_cfg.qmatrix_id = packet_copy_source.qmatrix_id
+                    fc.qmatrix_id = packet_copy_source.qmatrix_id
+                self.check_packet_copy_source(packet_copy_source)
+                parent = os.path.dirname(os.path.abspath(self._output_path))
+                os.makedirs(parent, exist_ok=True)
+                fd, self._temp_path = tempfile.mkstemp(
+                    prefix=".topos-copy-", suffix=".topos-tmp", dir=parent)
+                os.close(fd)
+                self._packet_copy = True
             if not self._lazy_mux and self._container_mode == "mov":
                 self._create_mux()
-        except RuntimeError:
+        except (RuntimeError, ToposPacketCopyUnsupported):
             raise
         except Exception as e:
             self._cleanup_temp()
@@ -1091,6 +1255,19 @@ class ToposVideoEncoder:
     #:   netproxy 为最粗域（同源 qp 单调性），恒启用。
     _EDGE_BALANCED_4K_SUPPRESS = frozenset({"standard", "hq"})
 
+    def _is_sdr_422_intra_mov(self, *, include_standard_sequence: bool = False) -> bool:
+        """Match the opaque Rec.709 path used by the SDR quality tests."""
+        return (
+            (self._container_mode == "mov" or (
+                include_standard_sequence and self._container_mode == "image_sequence"
+                and self._tier.tier_id == "standard" and self._image_tier is None))
+            and (self._stream_pixel_format, self._stream_bit_depth, self._native_profile) == (0, 10, 3)
+            and self._rans2 and self._gop == "intra"
+            and self._qp_override is None and not self._has_alpha and not self._aq_on
+            and all(self._cfg_fields[key] == 1 for key in ("primaries", "transfer", "matrix"))
+            and self._cfg_fields["range_code"] == 0
+        )
+
     def _effective_qmatrix_id(self) -> int:
         """帧配置量化矩阵（P5.1 档位矩阵；图片档位导出在子类覆写）。
 
@@ -1107,8 +1284,13 @@ class ToposVideoEncoder:
                 and self._native_profile == 3
             ):
                 return 0
-            if (int(self._config.width) >= 3840
-                    and self._tier.tier_id in self._EDGE_BALANCED_4K_SUPPRESS):
+            size = (int(self._config.width), int(self._config.height))
+            tier = self._tier.tier_id
+            if ((tier, size) in {("proxy", (3840, 2160)), ("lt", (1920, 1080))}
+                    and self._is_sdr_422_intra_mov()):
+                # Matched-rate comparisons and holdouts favored flat quantization here.
+                return 0
+            if size[0] >= 3840 and tier in self._EDGE_BALANCED_4K_SUPPRESS:
                 return 0
         return qm
 
@@ -1139,7 +1321,7 @@ class ToposVideoEncoder:
 
     def _effective_sar(self) -> tuple:
         """帧配置 SAR（默认 1:1；图片 RAW 档对齐 CLI = 未指定 0:0）。"""
-        return (1, 1)
+        return getattr(self._config, "sample_aspect_ratio", (1, 1))
 
     def _build_configs(self, alpha_bit_depth: int) -> tuple:
         """按指定位深构建 (movie_config, frame_config)（色彩/qp 字段同源）。"""
@@ -1151,9 +1333,11 @@ class ToposVideoEncoder:
         is_gbr = self._stream_pixel_format in (2, 3)
         matrix_code = 0 if is_gbr else f['matrix']
         range_code = 1 if is_gbr else f['range_code']
+        qmatrix = self._movie_cfg.qmatrix_id if self._packet_copy else self._effective_qmatrix_id()
+        sar_num, sar_den = getattr(self._config, "sample_aspect_ratio", (1, 1))
         movie_cfg = self._codec.movie_config(
             int(self._config.width), int(self._config.height),
-            qp=f['qp'], qmatrix=self._effective_qmatrix_id(),  # P5.1 档位矩阵
+            qp=f['qp'], qmatrix=qmatrix,  # P5.1 档位矩阵
             profile=self._native_profile,   # R4.4：tier → 帧头/tpcC profile
             alpha_mode=self._alpha_mode,
             alpha_bit_depth=alpha_bit_depth if self._has_alpha else 0,
@@ -1162,7 +1346,7 @@ class ToposVideoEncoder:
             color_primaries=f['primaries'],
             color_transfer=f['transfer'],
             color_matrix=matrix_code,
-            timescale=self._timescale,
+            timescale=self._timescale, sar_num=sar_num, sar_den=sar_den,
             bit_depth=self._stream_bit_depth,
             pixel_format=self._stream_pixel_format,
             **self._movie_config_audio_kwargs(),
@@ -1177,7 +1361,7 @@ class ToposVideoEncoder:
         fc.qp_base = f['qp']
         # P2 码率效率战役：444 profile 色度 qp 偏移（tier 声明；422 家族=0）
         fc.qp_delta_chroma = int(getattr(self._tier, 'chroma_qp_offset', 0) or 0)
-        fc.qmatrix_id = self._effective_qmatrix_id()   # P5.1（ADR-C033）
+        fc.qmatrix_id = qmatrix   # P5.1（ADR-C033）
         fc.profile = self._native_profile
         fc.pixel_format = self._stream_pixel_format  # R4.2/3：1=4:4:4，2=GBR
         fc.bit_depth = self._stream_bit_depth
@@ -1206,17 +1390,59 @@ class ToposVideoEncoder:
         # （reserved[0]=8，V7-R2）；位流侧 fh->flags bit2/bit3 选载，旧解码
         # 器对保留 flags 位非零干净拒绝。帧间 ip2（em=11）不携带。
         fc.reserved[5] = self._output_features() if fc.reserved[0] == 8 else 0
+        if self._companded_float and self._has_alpha and fc.reserved[0] == 8:
+            fc.reserved[7] = 1  # TC_ENCODE_COMPACT_ALPHA, independent lossless A16 bands
+        if self._uhd_ac_deadzone:
+            from .topos_binding import TC_ENCODE_AC_DEADZONE_EIGHTH
+
+            fc.reserved[6] = TC_ENCODE_AC_DEADZONE_EIGHTH
         return movie_cfg, fc
 
     def set_raw_meta(self, payload: bytes) -> None:
         """RC1：写入 TRAW 开发元数据（trwm 原子；open 后、close 前调用）。
 
-        供 RAW→RAW 直出透传源 as-shot 基线；重复写入以最后一次为准。
+        轨级参数必须与所有已接收的 CFA 源帧一致。
         """
+        from .topos_trwm import decode_trwm
+
+        decode_trwm(payload)
+        if self._stream_pixel_format != 3:
+            raise ValueError("TRWM requires a CFA stream")
+        if self._frame_count and self._frame_trwm != payload:
+            raise ValueError("TRWM cannot change after the first frame")
         if self._mux is None:
             raise RuntimeError(
                 "Topos encoder: set_raw_meta 须在 open() 之后调用")
         self._mux.set_raw_meta(payload)
+        self._raw_meta_payload = bytes(payload)
+
+    def _accept_cfa_metadata(self, frame: Any) -> None:
+        """An image owns its TRWM. A MOV has only one slot for the whole track."""
+        from .topos_trwm import decode_trwm
+
+        extra = getattr(frame, "extra", None) or {}
+        where = f"{extra.get('topos_source_path', '')} frame {frame.frame_index}"
+        if extra.get("topos_concealed_slices"):
+            raise ValueError(f"CFA damaged slices: {where}")
+        payload = extra.get("topos_trwm_payload")
+        params = extra.get("topos_trwm")
+        if payload is None and params is not None:
+            raise ValueError(f"CFA missing original TRWM payload: {where}")
+        if payload is not None:
+            payload = bytes(payload)
+            values = decode_trwm(payload)
+            if params is not None and params != values:
+                raise ValueError(f"CFA TRWM differs from original payload: {where}")
+        if self._container_mode == "mov":
+            if self._frame_count == 0:
+                if self._raw_meta_payload is not None:
+                    if payload is not None and self._raw_meta_payload != payload:
+                        raise ValueError(f"Conflicting MOV TRWM: {where}")
+                elif payload is not None:
+                    self.set_raw_meta(payload)
+            elif payload != self._frame_trwm:
+                raise ValueError(f"MOV cannot preserve varying or missing TRWM: {where}")
+        self._frame_trwm = payload
 
     def _create_mux(self) -> None:
         """以当前码流 alpha 位深创建 mux（临时文件此刻才落盘）。
@@ -1239,8 +1465,11 @@ class ToposVideoEncoder:
                     self._gop_ctx = ToposGopContext(self._codec, fc)
             parent = os.path.dirname(os.path.abspath(self._temp_path))
             os.makedirs(parent, exist_ok=True)
+            write_options = {}
+            if self._packet_copy and movie_cfg.visible_width * movie_cfg.visible_height >= 3840 * 2160:
+                write_options["cache_writes"] = False
             self._mux = self._binding['ToposMuxFile'](
-                self._codec, self._temp_path, movie_cfg)
+                self._codec, self._temp_path, movie_cfg, **write_options)
             self._apply_movie_meta()
             if self._raw_meta_payload:
                 # RC1：trwm 原子（RAW as-shot 基线随流走；声明在 tpcD 之后，
@@ -1354,6 +1583,8 @@ class ToposVideoEncoder:
     def encode_frame(self, frame: Any) -> None:
         if not self._is_open:
             raise RuntimeError("Topos encoder not open. Call open() first.")
+        if self._packet_copy:
+            raise RuntimeError("Cannot encode pixels in a TOPOS packet copy session")
 
         try:
             if self._pipelined:
@@ -1363,13 +1594,106 @@ class ToposVideoEncoder:
                 self._pipeline_submit(frame)
                 return
             planes = self._prepare_planes(frame)
-            self._encode_prepared(planes)
+            if self._stream_pixel_format == 3:
+                self._accept_cfa_metadata(frame)
+            extra = getattr(frame, 'extra', None) or {}
+            activity = extra.get(LUMA_ACTIVITY_KEY)
+            if (extra.get('opengl_output_buffer_lease') is None
+                    or getattr(frame, 'pixel_format', None) != 'yuv422p10le'
+                    or not isinstance(activity, float) or not math.isfinite(activity)
+                    or not 0.0 < activity <= self._color_full_scale + LUMA_ACTIVITY_EPSILON):
+                activity = None
+            self._encode_prepared(planes, luma_activity=activity)
         except Exception as e:
+            if self._budget_policy == "error" and self._budget and self._budget["overrun"]:
+                # An immediate budget refusal is terminal even for direct API users.
+                self.abort()
             logger.error("Topos encoder: encode error at frame %d: %s",
                          self._frame_count, e)
             raise RuntimeError(f"Topos encode error: {e}") from e
 
-    def _encode_prepared(self, planes: list) -> None:
+    def convert_yuv420p8_to_422p10(
+        self, planes: tuple[np.ndarray, ...],
+    ) -> tuple[np.ndarray, ...] | None:
+        """Prepare native planes that can outlive the render-to-encode handoff."""
+        if self._codec is None:
+            return None
+        size = 2 * planes[0].size
+        try:
+            allocation = self._yuv422p10_buffers.get_nowait()
+        except queue.Empty:
+            allocation = np.empty(size, dtype=np.uint16)
+        if allocation.size != size:
+            allocation = np.empty(size, dtype=np.uint16)
+        storage = np.asarray(PooledPixelBuffer(allocation, self._yuv422p10_buffers))
+        return self._codec.convert_yuv420p8_to_422p10(planes, storage=storage)
+
+    def check_packet_copy_source(self, source: ToposMovieSummary) -> None:
+        """Require a matching opaque, intra-frame 4:2:2 10-bit delivery tier."""
+        cfg = self._movie_cfg
+        if (self._container_mode != "mov"
+                or self.tier_id not in {"lt", "standard", "hq"}
+                or self._gop != "intra" or not self._rans2
+                or any(value is not None for value in (
+                    self._qp_override, self._bitrate_bps,
+                    self._max_video_bytes, self._max_file_bytes))):
+            raise ToposPacketCopyUnsupported("requested TOPOS encoding settings")
+        if ((source.profile, source.pixel_format, source.bit_depth, source.alpha_mode)
+                != (3, 0, 10, 0)
+                or source.bitstream_major != 7
+                or source.tier_id != topos_tier_numeric_id(self.tier_id)
+                or (source.width, source.height) != (cfg.visible_width, cfg.visible_height)
+                or any(getattr(source, field) != getattr(cfg, field) for field in (
+                    "profile", "pixel_format", "bit_depth", "alpha_mode", "alpha_bit_depth",
+                    "alpha_premultiplied", "qmatrix_id", "color_range", "color_primaries",
+                    "color_transfer", "color_matrix", "chroma_siting", "sar_num", "sar_den"))):
+            raise ToposPacketCopyUnsupported("source and output TOPOS stream settings differ")
+
+    def write_source_packet(self, packet: ctypes.Array, size: int) -> None:
+        """Write one V7-R2 intra sample, rebased to the next output timestamp."""
+        if not self._is_open or not self._packet_copy or self._mux is None:
+            raise RuntimeError("TOPOS packet copy session is not open")
+        # TPIC major at 6 and entropy_mode at 45. V7-R3 also uses major 7,
+        # but may depend on a previous frame. V7-R2 entropy mode 7 is intra.
+        if size <= 45 or packet[6] != b"\x07" or packet[45] != b"\x07":
+            raise ToposPacketCopyUnsupported("source sample is not TOPOS V7-R2 intra")
+        self._mux.add_packet_buffer(packet, size, self._last_pts, self._dur)
+        self._last_pts += self._dur
+        self._frame_count += 1
+
+    @contextlib.contextmanager
+    def overlap_mov_writes(self) -> Iterator[None]:
+        """Allow one immutable video packet in flight during the next encode.
+
+        The caller scopes this around the video loop only. The executor joins
+        before any audio write, finish or abort, including on cancellation.
+        """
+        from concurrent.futures import Future, ThreadPoolExecutor
+
+        if self._submit_mov_packet is not None:
+            raise RuntimeError("TOPOS MOV writer already active")
+        if (self._mux is None or self._container_mode != "mov" or self._packet_copy
+                or self._has_alpha or self._gop != "intra" or not self.consumes_planes_synchronously):
+            yield
+            return
+        write = self._mux.add_packet
+        pending: Future[None] | None = None
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ToposMux") as pool:
+            def submit(packet: bytes, pts: int, dur: int) -> None:
+                nonlocal pending
+                if pending is not None:
+                    pending.result()
+                pending = pool.submit(write, packet, pts, dur)
+
+            self._submit_mov_packet = submit
+            try:
+                yield
+                if pending is not None:
+                    pending.result()
+            finally:
+                self._submit_mov_packet = None
+
+    def _encode_prepared(self, planes: list, *, luma_activity: float | None = None) -> None:
         """编码一帧已转换平面（只允许主调用线程执行，避免并发 mux）。"""
         try:
             if self._gop_seg and self._container_mode == "mov" \
@@ -1389,7 +1713,7 @@ class ToposVideoEncoder:
                         "Topos image sequence currently requires explicit alpha depth"
                     )
                 pkt, stats = self._encode_packet(planes)
-                self._account_budget(stats)
+                self._account_budget(stats, len(pkt))
                 self._write_image_packet(pkt)
                 self._frame_count += 1
                 if self._frame_count % 100 == 0:
@@ -1399,10 +1723,13 @@ class ToposVideoEncoder:
                 # R3：首帧预算探测（mode2 自适应路径）→ 定深后建 mux
                 pkt, stats = self._probe_budget_and_open_mux(planes)
             else:
-                pkt, stats = self._encode_packet(planes)
-            self._account_budget(stats)
+                pkt, stats = self._encode_packet(planes, luma_activity=luma_activity)
+            self._account_budget(stats, len(pkt))
             pts = self._last_pts
-            self._mux.add_packet(pkt, pts=pts, dur=self._dur)
+            if self._submit_mov_packet is not None:
+                self._submit_mov_packet(pkt, pts, self._dur)
+            else:
+                self._mux.add_packet(pkt, pts=pts, dur=self._dur)
             self._last_pts += self._dur
             self._frame_count += 1
             if self._frame_count % 100 == 0:
@@ -1570,16 +1897,33 @@ class ToposVideoEncoder:
                 self._pipeline_encode_next(block=True)
 
     def _pipeline_discard(self) -> None:
-        """abort 路径：尽力停工人、丢弃在途帧（无输出残留）。"""
-        if self._convert_threads:
-            for _ in self._convert_threads:
-                try:
-                    self._convert_queue.put_nowait(None)
-                except queue.Full:
-                    pass
-            for t in self._convert_threads:
-                t.join(timeout=2.0)
+        """abort 路径：尽力停工人、丢弃在途帧（无输出残留）。
+
+        AUD-33403：join(timeout) 只代表"等待上限"，不代表工人已退出——
+        一次超长转换期间置空共享队列/条件变量，会让尚存的 worker 在
+        ``_converted_queue.put`` / ``_convert_cond`` 上抛 AttributeError
+        （后台线程异常噪声）。因此重试哨兵投递 + join 直到线程退出；
+        仅当所有工人确实终止后才清空共享对象。仍卡在单次转换里时保留
+        引用（编码器已废弃，daemon 工人随后自行消亡），绝不在 worker
+        存活时拆除其依赖。
+        """
+        threads = self._convert_threads
+        if threads:
+            for _ in range(_PIPELINE_DISCARD_JOIN_ROUNDS):
+                for _t in threads:
+                    try:
+                        self._convert_queue.put_nowait(None)
+                    except queue.Full:
+                        pass
+                for t in threads:
+                    t.join(timeout=2.0)
+                if not any(t.is_alive() for t in threads):
+                    break
             self._convert_threads = []
+            if any(t.is_alive() for t in threads):
+                # 病态情形：工人仍卡在一次转换中——共享对象留给它，
+                # 不置 None（引用随编码器实例一起回收）。
+                return
         if self._convert_queue is not None:
             try:
                 while True:
@@ -1590,11 +1934,10 @@ class ToposVideoEncoder:
         self._converted_map = None
         self._convert_cond = None
 
-    def close(self) -> None:
+    def close(self, *, should_cancel: Optional[Callable[[], bool]] = None) -> Optional[bool]:
         """定稿：预算元数据 → finish → 原子替换。0 帧 / 失败 → 删临时文件并抛错。"""
         if not self._is_open:
             return
-        self._restore_slice_threads()  # R6：先恢复进程级线程数（后续不再编码）
         try:
             # 流水线排空（先于 0 帧检查——在途帧此刻才真正编码/计数；
             # 放 try 内：转换错误走既有定稿失败清理路径，不泄漏临时文件）
@@ -1609,6 +1952,10 @@ class ToposVideoEncoder:
             if self._container_mode == "image_sequence":
                 if self._frame_count == 0:
                     raise RuntimeError("Topos image sequence: no frames written")
+                if should_cancel is not None and should_cancel():
+                    self._cleanup_temp()
+                    self._is_open = False
+                    return False
                 # C01：全部帧已落暂存目录，此处一次性提交到输出目录。
                 # 提交失败先回滚（暂存内保留被替换原文件的硬链接备份），
                 # 再走下方定稿失败清理路径。
@@ -1633,6 +1980,9 @@ class ToposVideoEncoder:
             self._is_open = False
             raise RuntimeError(f"Topos encoder: 定稿失败（输出未生成）: {e}") from e
         finally:
+            # Draining a pending packed frame may register the encoder for
+            # the first time. Restore the shared policy only after draining.
+            self._restore_slice_threads()
             # C13：GOP context 释放覆盖 close() 全部退出路径（finish 失败/
             # mux close 失败/replace 失败/成功）——close 失败仅告警不掩盖
             # 主错误；置 None 后成功路径尾部与 abort 的重复 close 均为 no-op。
@@ -1658,7 +2008,25 @@ class ToposVideoEncoder:
                     f"native 资源释放状态未确认）: {e}"
                 ) from e
             self._mux = None   # R1：定稿后不残留已关闭 mux 引用（abort 幂等依赖）
+            if should_cancel is not None and should_cancel():
+                self._cleanup_temp()
+                self._is_open = False
+                return False
             try:
+                if self._budget is not None or self._max_file_bytes is not None:
+                    actual = os.path.getsize(self._temp_path)
+                    if self._budget is not None:
+                        self._budget["file_bytes"] = actual
+                    if self._max_file_bytes is not None and actual > int(self._max_file_bytes):
+                        self._cleanup_temp()
+                        self._is_open = False
+                        raise RuntimeError(f"Topos encoder: {actual} bytes exceeds max_file_bytes="
+                                           f"{self._max_file_bytes}, output not published")
+                    # Stat can block on a slow volume. Recheck before publishing.
+                    if should_cancel is not None and should_cancel():
+                        self._cleanup_temp()
+                        self._is_open = False
+                        return False
                 os.replace(self._temp_path, self._output_path)
             except OSError as e:
                 self._cleanup_temp()
@@ -1678,6 +2046,7 @@ class ToposVideoEncoder:
                 t['bytes_max_frame'], t['frames_recorded'])
         logger.info("Topos encoder: closed, %d frames → %s",
                     self._frame_count, self._output_path)
+        return True if should_cancel is not None else None
 
     def abort(self) -> None:
         """取消路径：丢弃未定稿数据并删除临时文件（无输出残留）。"""
@@ -1724,9 +2093,7 @@ class ToposVideoEncoder:
         # 批 4 阶段 2（复查解锁）：TRAW 16-bit linear 归档（native
         # TC_IMG_PROFILE_RAW 已接受 pf3+bd16+profile7）。
         if self._half_float:
-            # HALF 样本域（spec §15）：image_profile 4（GBR444 float16；
-            # pf2/bd16/profile5 组合已由构造器校验冻结）
-            image_profile = 4
+            image_profile = self._image_tier.image_profile if self._companded_float else 4
         elif self._native_profile == 7:
             if self._stream_bit_depth not in (12, 16):
                 raise RuntimeError(
@@ -1779,6 +2146,10 @@ class ToposVideoEncoder:
             # native writer 按 spec §7 硬错。
             icc_bytes = getattr(self._config, 'icc_profile', None)
             extra = [(TOPOS_IMAGE_META_CHUNK_TYPE, meta_payload)]
+            if image_profile == 3 and self._frame_trwm is not None:
+                from .topos_image_binding import TC_IMG_CHUNK_TRWM
+
+                extra.append((TC_IMG_CHUNK_TRWM, self._frame_trwm))
             iccp_ref = False
             if icc_bytes:
                 extra.append((TC_IMG_CHUNK_ICCP, bytes(icc_bytes)))
@@ -1803,9 +2174,14 @@ class ToposVideoEncoder:
 
         N01：回滚未完成（``_image_sequence_keep_tmp``）时目录里保有
         唯一旧帧备份，禁止清理——保留给恢复流程，直到确认全部还原。
+
+        AUD-33401：实例终结（成功提交/取消/失败清理）即释放活性锁——
+        包括 rollback_incomplete 保留目录待恢复的场景（属主已不在，
+        恢复流程须能据此判死并接管）。
         """
         tmp_dir = self._image_sequence_tmp_dir
         self._image_sequence_tmp_dir = None
+        self._release_staging_alive_lock()
         if tmp_dir is None:
             return
         if self._image_sequence_keep_tmp:
@@ -1813,6 +2189,16 @@ class ToposVideoEncoder:
                 "Topos encoder: 序列回滚未完成——唯一备份保留于 %s"
                 "（下次对同一目标导出时自动尝试恢复）", tmp_dir)
             return
+        self._discard_finished_staging(tmp_dir)
+
+    def _discard_finished_staging(self, tmp_dir: str) -> None:
+        """Remove dispensable backups first, leaving the journal readable if interrupted."""
+        backup = os.path.join(tmp_dir, self._SEQ_BACKUP_DIR)
+        if os.path.lexists(backup):
+            shutil.rmtree(backup, ignore_errors=True)
+            if os.path.lexists(backup):
+                logger.warning("Topos encoder: 保留未清理完的暂存及日志 %s", tmp_dir)
+                return
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # —— N01/N02：序列暂存目录 + 提交事务（journal） ————————
@@ -1823,9 +2209,54 @@ class ToposVideoEncoder:
     _SEQ_BACKUP_DIR = ".backup"
     #: 暂存目录内事务日志文件名（原子写：tmp + fsync + replace）。
     _SEQ_JOURNAL_NAME = ".commit-journal.json"
+    #: AUD-33401：暂存目录内常驻活性锁文件名（属主持有 flock 直到
+    #: 实例终结；进程死亡/实例清理即自动释放——恢复侧"能拿到锁 = 属主
+    #: 已死"，与 PID 复用、跨主机网络盘场景无关）。
+    _SEQ_ALIVE_NAME = ".alive.lock"
 
     def _image_sequence_output(self) -> str:
         return self._output_path.rstrip(os.sep)
+
+    def _acquire_staging_alive_lock(self, tmp_dir: str) -> bool:
+        """对暂存目录的活性锁文件取排它建议锁（AUD-33401）。
+
+        锁在实例终结（fd 关闭/进程死亡）前一直持有，作为"属主存活"
+        的可验证凭证。平台无锁原语（无 flock 且无 msvcrt.locking）时
+        返回 False，活性判定回退到既有 PID 逻辑。
+        """
+        if not _lock_supported():
+            return False
+        path = os.path.join(tmp_dir, self._SEQ_ALIVE_NAME)
+        flags = os.O_CREAT | os.O_RDWR
+        if sys.platform == "win32":
+            flags |= os.O_BINARY
+        try:
+            fd = os.open(path, flags, 0o600)
+        except OSError as e:
+            logger.warning(
+                "Topos encoder: 序列暂存活性锁不可用（回退 PID 判活）: %s", e)
+            return False
+        try:
+            _lock_nonblocking(fd)
+        except OSError as e:
+            # 同目录文件被他人锁住（理论不应发生：mkdtemp 目录唯一）
+            logger.warning(
+                "Topos encoder: 序列暂存活性锁加锁失败（回退 PID 判活）: %s", e)
+            os.close(fd)
+            return False
+        self._staging_alive_fd = fd
+        return True
+
+    def _release_staging_alive_lock(self) -> None:
+        """释放活性锁（幂等；fd 关闭即解锁，无需显式 LOCK_UN）。"""
+        fd = self._staging_alive_fd
+        self._staging_alive_fd = None
+        if fd is None:
+            return
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
     def _create_image_sequence_staging(self) -> str:
         """创建按实例唯一的暂存目录，并先恢复同目标的中断事务。
@@ -1833,21 +2264,46 @@ class ToposVideoEncoder:
         N02：mkdtemp 保证并发导出不共享目录——一方取消只删自己的目录，
         另一方的帧不受影响。N01：建目录即写 journal(state=writing)，使
         得进程中断后恢复流程能区分"活实例"与"可恢复的死实例"。
+
+        AUD-33400：journal 是 N01/N02 恢复机制的事务凭证——"创建
+        态"写入失败即中止本次导出并清理暂存（此前仅告警，同一目标的
+        另一实例会按"无 journal = 死亡"直接 rmtree **活**暂存目录）。
+        AUD-33401：恢复扫描纳入同目标提交锁临界区（此前先恢复后提交、
+        不与在途提交互斥），且暂存属主持有 flock 活性锁供恢复侧核验。
         """
         output = self._image_sequence_output()
         parent = os.path.dirname(output) or "."
         base = os.path.basename(output)
-        self._recover_stale_image_staging(parent, base)
-        tmp_dir = tempfile.mkdtemp(prefix=f"{base}{self._SEQ_TMP_MARK}.",
-                                   dir=parent)
-        self._write_sequence_journal(tmp_dir, state="writing")
-        return tmp_dir
+        # Hold the lock until both the owner marker and journal are visible.
+        # A fresh target has no directory to lock yet, so synchronize initial
+        # scans on the existing parent without creating a user-facing output.
+        with self._sequence_commit_lock(output):
+            self._recover_stale_image_staging(parent, base)
+            tmp_dir = tempfile.mkdtemp(prefix=f"{base}{self._SEQ_TMP_MARK}.",
+                                       dir=parent)
+            self._acquire_staging_alive_lock(tmp_dir)
+            try:
+                self._write_sequence_journal(tmp_dir, state="writing")
+            except OSError:
+                # journal 写失败 = 恢复锚点缺失：清掉刚建的暂存并中止，
+                # 绝不留"无 journal 的活目录"给并发恢复流程误删（AUD-33400）
+                self._release_staging_alive_lock()
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                raise
+            return tmp_dir
 
     def _sequence_journal_path(self, tmp_dir: str) -> str:
         return os.path.join(tmp_dir, self._SEQ_JOURNAL_NAME)
 
     def _write_sequence_journal(self, tmp_dir: str, **fields: Any) -> None:
-        """原子写事务日志（tmp + fsync + replace）——中断后可据此恢复。"""
+        """原子写事务日志（tmp + fsync + replace）——中断后可据此恢复。
+
+        AUD-33400：journal 是两阶段提交的唯一恢复锚点，写失败视为致命
+        并抛 OSError（此前仅告警继续——创建态丢失时并发实例按"无
+        journal = 死亡"误删活暂存；prepared 态丢失时进程中断后恢复
+        流程会连 .backup 一起 rmtree，已被替换的用户旧帧永久丢失）。
+        非关键收尾态（rolled_back 等）的调用方自行决定是否吞掉本异常。
+        """
         journal: Dict[str, Any] = {
             "version": 1,
             "output": self._image_sequence_output(),
@@ -1863,12 +2319,15 @@ class ToposVideoEncoder:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, path)
-        except OSError as e:  # 日志属恢复辅助，失败不阻断主流程
-            logger.warning("Topos encoder: 写序列事务日志失败: %s", e)
+        except OSError:
+            logger.exception(
+                "Topos encoder: 写序列事务日志失败（state=%s）——恢复锚点"
+                "缺失，本次导出/提交必须中止", journal.get("state"))
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
+            raise
 
     @staticmethod
     def _read_sequence_journal(tmp_dir: str) -> Optional[Dict[str, Any]]:
@@ -1881,14 +2340,60 @@ class ToposVideoEncoder:
             return None
 
     @staticmethod
+    def _probe_staging_alive_lock(tmp_dir: str) -> Optional[bool]:
+        """探测暂存目录的常驻活性锁（AUD-33401）。
+
+        flock 锁随进程死亡/属主实例终结自动释放，与 PID 复用、跨主机
+        网络盘场景无关。
+
+        Returns:
+            True: 锁被持有（属主存活）；False: 锁可获取（属主已死）；
+            None: 无活性锁文件（旧版暂存目录）或平台无 flock——回退
+            既有 PID 判活。
+        """
+        if not _lock_supported():
+            return None
+        path = os.path.join(tmp_dir, ToposVideoEncoder._SEQ_ALIVE_NAME)
+        if not os.path.lexists(path):
+            return None  # 旧版暂存目录（无心跳锁）：回退 PID 判活
+        open_flags = os.O_RDWR | (os.O_BINARY if sys.platform == "win32" else 0)
+        try:
+            fd = os.open(path, open_flags)
+        except OSError:
+            # 打不开（权限等）：保守视为存活——宁可漏恢复，不误删活暂存
+            return True
+        try:
+            try:
+                _lock_nonblocking(fd)
+            except OSError:
+                return True  # BlockingIOError 等：锁被持有 → 属主存活
+            try:
+                _unlock(fd)
+            except OSError:
+                pass
+            return False  # 锁可获取 → 属主已死
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    @staticmethod
     def _staging_owner_alive(journal: Optional[Dict[str, Any]],
                              tmp_dir: str) -> bool:
-        """journal 记录的宿主是否仍在使用该暂存目录（无 journal 视为死亡）。
+        """宿主是否仍在使用该暂存目录（活性锁优先于尚未落盘的 journal）。
 
         同进程：state=writing（仍在写帧，含其它线程/实例）或提交正在
         执行（登记表命中）才算活——回滚未完成/异常中断的残留允许被
         同进程的下一次导出立即恢复，不必等进程退出。
+
+        AUD-33401：优先核验暂存内常驻 flock 活性锁（锁被持有即属主
+        存活，与平台/主机/PID 复用无关）；无锁文件的旧版暂存回退既有
+        PID 判活（PID 复用敏感、跨主机失真，仅作兜底）。
         """
+        alive = ToposVideoEncoder._probe_staging_alive_lock(tmp_dir)
+        if alive is not None:
+            return alive
         if not journal:
             return False
         pid = journal.get("pid")
@@ -1904,7 +2409,13 @@ class ToposVideoEncoder:
             return True
         except ProcessLookupError:
             return False
-        except OSError:  # EPERM 等：进程存在但属他人
+        except OSError as exc:  # EPERM 等：进程存在但属他人
+            # Windows（W01 实案）：已退出且句柄全释放的 PID，OpenProcess
+            # 返回 ERROR_INVALID_PARAMETER(87)，CPython 以 OSError 透出
+            # 而不映射 ESRCH——语义即"进程不存在"，按死亡处理；其余
+            # OSError 维持"存在但属他人"。
+            if getattr(exc, "winerror", None) == 87:
+                return False
             return True
 
     def _recover_stale_image_staging(self, parent: str, base: str) -> None:
@@ -1915,19 +2426,17 @@ class ToposVideoEncoder:
           输出序列收敛回提交前状态；还原失败保留目录待人工/下次处理；
         - committed / rolled_back：输出已是终态 → 清理即可。
 
-        输出目录不存在时无"混合版本"可收敛，直接清理（旧序列已被用户
-        删除，备份无从谈起）。
+        无法核实恢复范围时保留备份，并在覆盖新文件前中止。
         """
         prefix = f"{base}{self._SEQ_TMP_MARK}."
-        try:
-            names = sorted(os.listdir(parent))
-        except OSError:
-            return
-        for name in names:
+        for name in sorted(os.listdir(parent)):
             if not name.startswith(prefix):
                 continue
             stale = os.path.join(parent, name)
-            if not os.path.isdir(stale):
+            if os.path.islink(stale) or not os.path.isdir(stale):
+                continue
+            if self._image_sequence_tmp_dir and os.path.abspath(stale) == os.path.abspath(
+                    self._image_sequence_tmp_dir):
                 continue
             journal = self._read_sequence_journal(stale)
             if self._staging_owner_alive(journal, stale):
@@ -1938,99 +2447,76 @@ class ToposVideoEncoder:
             self, stale: str, journal: Optional[Dict[str, Any]]) -> None:
         state = (journal or {}).get("state")
         output = (journal or {}).get("output")
-        frames = (journal or {}).get("frames") or []
-        if state not in ("prepared", "rollback_incomplete") \
-                or not isinstance(output, str) \
-                or not os.path.isdir(output):
-            shutil.rmtree(stale, ignore_errors=True)
-            return
+        frames = (journal or {}).get("frames")
         backup_dir = os.path.join(stale, self._SEQ_BACKUP_DIR)
-        unrestored: List[str] = []
-        for entry in frames:
-            if not isinstance(entry, dict):
-                continue
-            name = entry.get("name")
-            if not isinstance(name, str):
-                continue
-            dst = os.path.join(output, name)
-            if entry.get("existed"):
-                bak = os.path.join(backup_dir, name)
-                if os.path.lexists(bak):
-                    try:
-                        os.replace(bak, dst)
-                    except OSError:
-                        unrestored.append(name)
-                elif os.path.lexists(dst):
-                    # 备份已被先前一次部分恢复消耗，dst 即旧内容
-                    pass
-                else:
-                    unrestored.append(name)
-            else:
-                try:
-                    os.unlink(dst)
-                except OSError:
-                    pass
-        if unrestored:
-            logger.error(
-                "Topos encoder: 中断事务自动恢复未完成——帧 %s 的旧内容"
-                "仍在备份 %s，目录保留待下次恢复", unrestored, backup_dir)
+        if state not in ("prepared", "rollback_incomplete"):
+            if state not in ("writing", "committed", "rolled_back") and os.path.lexists(backup_dir):
+                raise RuntimeError(f"序列事务日志缺失，保留备份: {backup_dir}")
+            self._discard_finished_staging(stale)
             return
-        if journal.get("created_output"):
-            # 与 _rollback_image_sequence 对齐：本次新建的输出目录在恢复
-            # 后为空则移除，不留伪成功空目录。
-            try:
-                if not any(os.scandir(output)):
-                    os.rmdir(output)
-            except OSError:
-                pass
-        shutil.rmtree(stale, ignore_errors=True)
-        logger.info(
-            "Topos encoder: 已恢复同目标中断事务（输出收敛回提交前状态，"
-            "暂存目录 %s 已清理）", stale)
+        # Never let a journal for another target or malformed file list
+        # replace unrelated user files. Keep the only backup for inspection.
+        if (not isinstance(output, str) or not os.path.isdir(output)
+                or os.path.realpath(output) != os.path.realpath(self._image_sequence_output())
+                or os.path.islink(backup_dir)
+                or not isinstance(frames, list) or not frames
+                or not all(isinstance(f, dict) and isinstance(f.get("name"), str)
+                           and re.fullmatch(r"frame_[0-9]{4,}\.toos", f["name"])
+                           and isinstance(f.get("existed"), bool) for f in frames)):
+            raise RuntimeError(f"序列事务范围无法核实，保留备份: {backup_dir}")
+        # During a new commit the locked destination must remain in place.
+        remove_empty = bool((journal or {}).get("created_output")) and not self._image_sequence_tmp_dir
+        unrestored = self._rollback_image_sequence(stale, output, frames, created_output=remove_empty)
+        if unrestored:
+            raise RuntimeError(f"中断事务自动恢复未完成: {unrestored}，保留备份: {backup_dir}")
+        # A surviving prepared journal must never be replayed over newer frames.
+        shutil.rmtree(stale)
+        logger.info("Topos encoder: 已恢复同目标中断事务 %s", stale)
 
     @contextlib.contextmanager
     def _sequence_commit_lock(self, output: str) -> Iterator[None]:
-        """同目标提交互斥：输出目录 fd 上的 flock（不产生额外文件）。
-
-        只在提交期间持有——写帧/取消阶段互不干扰（N02 完成标准：两个
-        实例同目标交错写/取消/定稿互不删除对方数据）。flock 不可用的
-        平台降级为无锁（帧级 os.replace 本身原子，串行化是集合边界）。
-        """
-        os.makedirs(output, exist_ok=True)
-        fd: Optional[int] = None
-        locked = False
-        if _HAS_FCNTL:
-            try:
-                fd = os.open(output, os.O_RDONLY)
+        """Serialize staging setup, publication and rollback on the same target."""
+        parent = os.path.dirname(output) or "."
+        os.makedirs(parent, exist_ok=True)
+        with contextlib.ExitStack() as locks:
+            if _HAS_FCNTL:
+                # The target may not exist yet or may be removed by rollback.
+                # Always lock its stable parent before locking an existing target.
+                fd = os.open(parent, os.O_RDONLY)
+                locks.callback(os.close, fd)
                 fcntl.flock(fd, fcntl.LOCK_EX)
-                locked = True
-            except OSError as e:
-                logger.warning(
-                    "Topos encoder: 序列提交锁不可用，降级为无锁提交: %s", e)
-        try:
+                if os.path.isdir(output) and not os.path.samefile(output, parent):
+                    fd = os.open(output, os.O_RDONLY)
+                    locks.callback(os.close, fd)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+            elif _HAS_MSVCRT:  # pragma: no cover - Windows
+                import hashlib
+
+                key = hashlib.sha256(os.fsencode(os.path.normcase(os.path.realpath(output)))).hexdigest()
+                # Reuse a stable lock file. Unlinking it on release would let
+                # a third process race a waiter on the original file.
+                path = os.path.join(tempfile.gettempdir(), f"topos-sequence-{key}.lock")
+                fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_BINARY, 0o600)
+                locks.callback(os.close, fd)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            else:
+                locks.enter_context(_SEQ_PUBLISH_FALLBACK_LOCK)
             yield
-        finally:
-            if locked and fd is not None:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
 
     @staticmethod
-    def _fsync_best_effort(path: str) -> None:
+    def _fsync_best_effort(path: str, *, staged_frame: bool = False) -> None:
         try:
-            fd = os.open(path, os.O_RDONLY)
+            flags = os.O_RDWR if staged_frame and sys.platform == "win32" else os.O_RDONLY
+            fd = os.open(path, flags)
             try:
                 os.fsync(fd)
             finally:
                 os.close(fd)
         except OSError:
-            pass
+            # A failed data flush (including deferred ENOSPC) must not publish
+            # the batch. Directory sync is optional on platforms lacking it.
+            if staged_frame:
+                raise
 
     def _commit_image_sequence(self) -> None:
         """把暂存帧提交进输出目录；覆盖策略 = 同名替换、其余不动。
@@ -2055,67 +2541,78 @@ class ToposVideoEncoder:
         if tmp_dir is None or not self._image_sequence_paths:
             return
         output = self._image_sequence_output()
-        existed_before = os.path.lexists(output)
         backup_dir = os.path.join(tmp_dir, self._SEQ_BACKUP_DIR)
         frames: List[Dict[str, Any]] = []
         with _SEQ_COMMIT_IN_FLIGHT_LOCK:
             _SEQ_COMMIT_IN_FLIGHT.add(tmp_dir)
         try:
             with self._sequence_commit_lock(output):
-                os.makedirs(backup_dir, exist_ok=True)
-                # 1) 备份 + 记账
-                for src in self._image_sequence_paths:
-                    name = os.path.basename(src)
-                    dst = os.path.join(output, name)
-                    existed = os.path.lexists(dst)
-                    if existed:
-                        bak = os.path.join(backup_dir, name)
-                        if os.path.lexists(bak):
-                            os.unlink(bak)
-                        try:
-                            os.link(dst, bak, follow_symlinks=False)
-                        except OSError:
-                            # 硬链接不可用（exotic fs）→ 内容级备份保字节
-                            shutil.copy2(dst, bak, follow_symlinks=False)
-                    frames.append({"name": name, "existed": existed})
-                # 2) prepared：此后中断可被恢复流程整体回滚
-                self._write_sequence_journal(
-                    tmp_dir, state="prepared", frames=frames,
-                    created_output=not existed_before)
-                # 3) 暂存帧落盘（发布前持久化，journal 才有意义）
-                for src in self._image_sequence_paths:
-                    self._fsync_best_effort(src)
-                # 4) 逐帧发布
-                for src in self._image_sequence_paths:
-                    name = os.path.basename(src)
-                    os.replace(src, os.path.join(output, name))
-                # 5) committed：输出为终态，备份可弃
-                self._write_sequence_journal(tmp_dir, state="committed")
-            self._fsync_best_effort(output)
-            # 成功：备份随暂存目录一并丢弃
-            self._remove_image_sequence_tmp_dir()
-        except BaseException as e:
-            unrestored = self._rollback_image_sequence(
-                tmp_dir, output, frames, created_output=not existed_before)
-            if unrestored:
-                self._image_sequence_keep_tmp = True
+                existed_before = os.path.lexists(output)
+                os.makedirs(output, exist_ok=True)
+                # Another job may have failed since this writer started
+                # staging. Finish its rollback before publishing this batch.
+                self._recover_stale_image_staging(
+                    os.path.dirname(output) or ".", os.path.basename(output))
                 try:
+                    os.makedirs(backup_dir, exist_ok=True)
+                    # 1) 备份 + 记账
+                    for src in self._image_sequence_paths:
+                        name = os.path.basename(src)
+                        dst = os.path.join(output, name)
+                        existed = os.path.lexists(dst)
+                        if existed:
+                            bak = os.path.join(backup_dir, name)
+                            if os.path.lexists(bak):
+                                os.unlink(bak)
+                            try:
+                                os.link(dst, bak, follow_symlinks=False)
+                            except OSError:
+                                # 硬链接不可用（exotic fs）→ 内容级备份保字节
+                                shutil.copy2(dst, bak, follow_symlinks=False)
+                        frames.append({"name": name, "existed": existed})
+                    # 2) prepared：此后中断可被恢复流程整体回滚
                     self._write_sequence_journal(
-                        tmp_dir, state="rollback_incomplete", frames=frames,
+                        tmp_dir, state="prepared", frames=frames,
                         created_output=not existed_before)
-                except Exception:
-                    pass
-                raise RuntimeError(
-                    f"序列提交失败且回滚未完成：旧帧 {unrestored} 暂未能"
-                    f"还原，唯一备份保留于 {backup_dir}（下次对同一目标"
-                    f"导出时自动尝试恢复）") from e
-            try:
-                self._write_sequence_journal(
-                    tmp_dir, state="rolled_back", frames=frames,
-                    created_output=not existed_before)
-            except Exception:
-                pass
-            raise
+                    # 3) 暂存帧落盘（发布前持久化，journal 才有意义）
+                    for src in self._image_sequence_paths:
+                        self._fsync_best_effort(src, staged_frame=True)
+                    # 4) 逐帧发布
+                    for src in self._image_sequence_paths:
+                        name = os.path.basename(src)
+                        os.replace(src, os.path.join(output, name))
+                    # 5) committed：输出为终态，备份可弃
+                    self._write_sequence_journal(tmp_dir, state="committed")
+                except BaseException as e:
+                    unrestored = self._rollback_image_sequence(
+                        tmp_dir, output, frames, created_output=not existed_before)
+                    if unrestored:
+                        self._image_sequence_keep_tmp = True
+                        try:
+                            self._write_sequence_journal(
+                                tmp_dir, state="rollback_incomplete", frames=frames,
+                                created_output=not existed_before)
+                        except OSError:
+                            pass
+                        # Allow the next lock holder to claim this backup
+                        # immediately, even before close() unwinds.
+                        self._release_staging_alive_lock()
+                        raise RuntimeError(
+                            f"序列提交失败且回滚未完成：旧帧 {unrestored} 暂未能"
+                            f"还原，唯一备份保留于 {backup_dir}（下次对同一目标"
+                            f"导出时自动尝试恢复）") from e
+                    try:
+                        self._write_sequence_journal(
+                            tmp_dir, state="rolled_back", frames=frames,
+                            created_output=not existed_before)
+                    except OSError:
+                        pass
+                    self._remove_image_sequence_tmp_dir()
+                    raise
+                self._fsync_best_effort(output)
+                # Keep the same lock through owner release and rmtree. A
+                # scanner must never observe a half-removed transaction.
+                self._remove_image_sequence_tmp_dir()
         finally:
             with _SEQ_COMMIT_IN_FLIGHT_LOCK:
                 _SEQ_COMMIT_IN_FLIGHT.discard(tmp_dir)
@@ -2148,8 +2645,10 @@ class ToposVideoEncoder:
             else:
                 try:
                     os.unlink(dst)
-                except OSError:
+                except FileNotFoundError:
                     pass
+                except OSError:
+                    unrestored.append(name)
         if created_output and not unrestored:
             try:
                 if not any(os.scandir(output)):
@@ -2357,6 +2856,8 @@ class ToposVideoEncoder:
             self._mux.add_audio(data, num_samples)
         else:
             self._mux.add_audio_to(track, data, num_samples)
+        if self._budget is not None:
+            self._budget["audio_packet_bytes"] += len(data)
 
     def _mux_set_track_asc(self, track: int, asc: bytes) -> None:
         if track == 0:
@@ -2512,12 +3013,28 @@ class ToposVideoEncoder:
 
     def _should_full_domain_check(self) -> bool:
         """P1-12：码值域全平面扫描调度——首帧全检、此后每 256 帧抽检；
-        TOPOS_ENCODER_FULL_CHECK=1（调试/仲裁）强制逐帧全检。"""
+        TOPOS_ENCODER_FULL_CHECK=1（调试/仲裁）强制逐帧全检。
+
+        AUD-33405：计数器读-改-写在锁内完成——pipelined 模式下多个转换
+        worker 并发调用本方法，无锁时抽检帧序会随线程调度漂移/重复。
+        """
         if os.environ.get('TOPOS_ENCODER_FULL_CHECK', '') == '1':
             return True
-        due = self._frames_domain_checked % 256 == 0
-        self._frames_domain_checked += 1
+        with self._domain_stats_lock:
+            due = self._frames_domain_checked % 256 == 0
+            self._frames_domain_checked += 1
         return due
+
+    def _claim_warn(self, flag: str) -> bool:
+        """一次性告警标志的原子 check-and-set（AUD-33405）。
+
+        返回 True 表示本次调用赢得告警权；并发转换线程里同一告警只发一次。
+        """
+        with self._domain_stats_lock:
+            claimed = not getattr(self, flag)
+            if claimed:
+                setattr(self, flag, True)
+            return claimed
 
     def _apply_slice_threads_once(self) -> None:
         """首次编码前登记线程数偏好（复验 P1-17：协作式登记表取代
@@ -2589,7 +3106,7 @@ class ToposVideoEncoder:
         """有序回收最老段：mux/pts/预算记账都在主线程，顺序=段序=帧序。"""
         fut = self._seg_futs.pop(0)
         for pkt, st in fut.result():
-            self._account_budget(st)
+            self._account_budget(st, len(pkt))
             self._mux.add_packet(pkt, pts=self._last_pts, dur=self._dur)
             self._last_pts += self._dur
 
@@ -2665,10 +3182,48 @@ class ToposVideoEncoder:
         if self._bitrate_bps is not None:
             per_frame_bits = float(self._bitrate_bps) * self._dur / float(self._timescale)
             return max(1, int(per_frame_bits / 8.0))
+        if self._uhd_proxy_detail:
+            # UHD DNxHR HQX yardsticks: Apple Proxy averaged 0.705–0.728 bpp.
+            return round(0.70 * int(self._config.width) * int(self._config.height) / 8)
         return self._tier.frame_target_bytes(
             int(self._config.width), int(self._config.height))
 
-    def _encode_packet(self, planes: list, frame_cfg: Any = None) -> Tuple[bytes, Any]:
+    def _stabilize_hq_rate_seed(self, fc: Any, planes: list, target: int,
+                                packet: bytes, stats: Any, qp: int) -> tuple[bytes, Any, int]:
+        """Prefer the adjacent coarser UHD HQ seed when both fit within 2% of target."""
+        if not (
+            64 <= qp < TOPOS_QP_MAX and 100 * len(packet) >= 98 * target
+            and self._tier.tier_id == "hq"
+            and (int(self._config.width), int(self._config.height)) == (3840, 2160)
+            and self._max_video_bytes is None and self._max_file_bytes is None
+            and self._is_sdr_422_intra_mov()
+        ):
+            return packet, stats, qp
+
+        trial_cfg = self._clone_frame_cfg(fc)
+        trial_cfg.qp_base = qp + 1
+        try:
+            trial, trial_stats = self._codec.encode_frame(trial_cfg, planes)
+        except ToposCodecError as error:
+            logger.warning("Topos HQ: 首帧 QP %d 探测失败：%s", qp + 1, error)
+            return packet, stats, qp
+        if 98 * target <= 100 * len(trial) and len(trial) <= min(target, len(packet)):
+            return trial, trial_stats, qp + 1
+        return packet, stats, qp
+
+    def _encode_rate_anchor(self, fc: Any, planes: list, target: int) -> tuple[bytes, Any, int]:
+        """Include the measured, QP-independent lossless matte in the search ceiling."""
+        if self._separate_color_target:
+            _, sample = self._codec.encode_frame(fc, planes)
+            target += int(sample.alpha_payload_bytes)
+        return self._codec.encode_sized(
+            fc, planes, target, qp_min=self._rate_qp_min, qp_max=TOPOS_QP_MAX)
+
+    def _feedback_size(self, packet: bytes, stats: Any) -> int:
+        return len(packet) - (int(stats.alpha_payload_bytes) if self._separate_color_target else 0)
+
+    def _encode_packet(self, planes: list, frame_cfg: Any = None,
+                       *, luma_activity: float | None = None) -> Tuple[bytes, Any]:
         """编码一帧 → (packet, stats)。
 
         R3：stats（颜色/alpha 分载荷 + alpha 最大误差）不再丢弃——预算
@@ -2686,6 +3241,12 @@ class ToposVideoEncoder:
             pkt, st = self._gop_ctx.encode_frame(planes)
             return pkt, st
         if self._qp_override is not None:
+            if self._companded_float and self._slice_threads is None:
+                from .topos_float import float_encode_workers
+
+                workers = float_encode_workers(self._codec, self._config.width, self._config.height)
+                if workers:
+                    return self._codec.encode_frame(fc, planes, workers=workers)
             return self._codec.encode_frame(fc, planes)
         target = self._frame_target_bytes()
         if target is None:
@@ -2697,18 +3258,19 @@ class ToposVideoEncoder:
         # 不推进反馈状态（探测编码不计入码控序列）。
         if frame_cfg is not None:
             pkt, stats, _qp_used = self._codec.encode_sized(
-                fc, planes, target, qp_min=0, qp_max=TOPOS_QP_MAX)
+                fc, planes, target, qp_min=self._rate_qp_min, qp_max=TOPOS_QP_MAX)
             return pkt, stats
         rc = self._rc
         if rc is None or not rc.active:
-            pkt, stats, qp_used = self._codec.encode_sized(
-                fc, planes, target, qp_min=0, qp_max=TOPOS_QP_MAX)
+            pkt, stats, qp_used = self._encode_rate_anchor(fc, planes, target)
+            pkt, stats, qp_used = self._stabilize_hq_rate_seed(
+                fc, planes, target, pkt, stats, qp_used)
             # V2.x AQ qp 顶格守卫：搜索落到 qp95 且超目标时关 AQ 重编同 qp
             #（AQ 在 qp95 只会更胖——+偏移被钳 95、−偏移细化忙带；地板档
             # 低码率 tier 不因 AQ 加重 qp 顶格超支。确定性判定，
             # qp 不变 ⇒ 仅去掉色度带偏移）。
             if (self._aq_on and int(qp_used) >= TOPOS_QP_MAX
-                    and len(pkt) > target):
+                    and self._feedback_size(pkt, stats) > target):
                 fcg = self._clone_frame_cfg(fc)
                 fcg.reserved[1] = 0
                 pkt2, stats2, _ = self._codec.encode_sized(
@@ -2718,31 +3280,33 @@ class ToposVideoEncoder:
             if rc is None:
                 budget = self._resolve_video_budget()
                 rc = ToposRateFeedback(
-                    target, qp_max=TOPOS_QP_MAX,
+                    target, qp_min=self._rate_qp_min, qp_max=TOPOS_QP_MAX,
+                    # UHD Proxy rate curves change by a factor of two in
+                    # about five QP steps. The historical gain overshoots.
+                    frame_gain=5.0 if self._uhd_proxy_detail else 8.0,
                     total_budget_bytes=budget,
                     total_frames=(int(self._budget_frames)
                                   if budget is not None else None))
                 self._rc = rc
-            rc.seed(qp_used, len(pkt))
+            rc.seed(qp_used, self._feedback_size(pkt, stats))
             return pkt, stats
         fc.qp_base = rc.qp
         # P4 帧级码控：复杂度前瞻（本帧编码前的空间活动度比）→ 预测复杂度
         # 突变（或 rc 切换检测 reseed_hint）时对本帧做 sized 搜索即刻重锚，
         # 复杂帧首帧即拿到正确 qp（不被平均码率饿死/撑死）。冷却 8 帧
         # 防闪烁内容反复重锚（确定性：活动度是平面的纯函数）。
-        if self._should_reanchor(planes, rc):
-            pkt, stats, qp_used = self._codec.encode_sized(
-                fc, planes, int(rc.target), qp_min=0, qp_max=TOPOS_QP_MAX)
-            rc.anchored(qp_used, len(pkt))
+        if self._should_reanchor(planes, rc, luma_activity=luma_activity):
+            pkt, stats, qp_used = self._encode_rate_anchor(fc, planes, int(rc.target))
+            rc.anchored(qp_used, self._feedback_size(pkt, stats))
             return pkt, stats
         pkt, stats = self._codec.encode_frame(fc, planes)
-        if self._aq_on and int(rc.qp) >= TOPOS_QP_MAX and len(pkt) > target:
+        if self._aq_on and int(rc.qp) >= TOPOS_QP_MAX and self._feedback_size(pkt, stats) > target:
             fcg = self._clone_frame_cfg(fc)
             fcg.reserved[1] = 0
             pkt2, stats2 = self._codec.encode_frame(fcg, planes)
             if len(pkt2) < len(pkt):
                 pkt, stats = pkt2, stats2
-        rc.note(len(pkt))
+        rc.note(self._feedback_size(pkt, stats))
         return pkt, stats
 
     #: P4 复杂度前瞻：活动度比阈值（与 rc.cut_factor 同值语义）与重锚冷却。
@@ -2760,13 +3324,13 @@ class ToposVideoEncoder:
         w = len(y) // h
         if w < 2:
             return 1.0
-        sample = y.reshape(h, w)[::16, ::4].astype(np.int32)
+        sample = y.reshape(h, w)[::LUMA_ACTIVITY_ROW_STEP, ::LUMA_ACTIVITY_COLUMN_STEP].astype(np.int32)
         dx = float(np.abs(np.diff(sample, axis=1)).mean())
-        return dx + 1e-6
+        return dx + LUMA_ACTIVITY_EPSILON
 
-    def _should_reanchor(self, planes: list, rc: Any) -> bool:
+    def _should_reanchor(self, planes: list, rc: Any, *, luma_activity: float | None = None) -> bool:
         """P4 重锚判定：rc 切换检测信号，或本帧复杂度前瞻比超阈值。"""
-        cplx = self._complexity_estimate(planes)
+        cplx = self._complexity_estimate(planes) if luma_activity is None else luma_activity
         prev = self._cplx_prev
         self._cplx_prev = cplx
         if self._frame_count - self._last_reanchor < self._REANCHOR_COOLDOWN:
@@ -2809,14 +3373,16 @@ class ToposVideoEncoder:
             ctypes.memmove(ctypes.byref(fc), ctypes.byref(self._frame_cfg),
                            ctypes.sizeof(_CFrameConfig))
             fc.alpha_bit_depth = depth
-            # T1.5：探测固定 V1 口径（reserved[0]=0）——深度决策钉住历史
+            # 16-bit 超出 V1 的样本域，沿用生产宽域熵编码。10/12-bit
+            # 探测固定 V1 口径（reserved[0]=0）——深度决策钉住历史
             # 行为，不随熵模式漂移（V2 下 color/alpha 负载比例改变会诱发
             # a12→a8 的画质回归）；首帧随后以生产配置重编码。AQ/RDO
             # 同理钉住（reserved[1/2]=0）：深度决策不随实验开关漂移。
             # reserved[5]（P6 输出特性）必须一并清零：该槽仅在 em=8 下合法
             # （native 域校验按 reserved[0] 分支），残留非零会让整个 sized
             # 探测被拒——422 10-bit 目标体积导出曾因此在首帧直接报错。
-            fc.reserved[0] = 0
+            if self._stream_bit_depth <= 12:
+                fc.reserved[0] = 0
             fc.reserved[1] = 0
             fc.reserved[2] = 0
             fc.reserved[5] = 0
@@ -2835,11 +3401,25 @@ class ToposVideoEncoder:
             self._alpha_stream_depth = chosen_depth
             self._budget['adapted'] = True
         self._create_mux()
-        # 生产口径（默认 V2）重编码首帧——探测包（V1）只用于决策，不入流。
+        # 以生产配置重编码首帧，探测包只用于决策，不入流。
         pkt, stats = self._encode_packet(planes)
         return pkt, stats
 
-    def _account_budget(self, stats: Any) -> None:
+    def alpha_budget_snapshot(self) -> Optional[dict[str, Any]]:
+        """Unsaturated counters for export reports. Keep the tpcB ABI intact."""
+        if not self._budget or not self._budget["frames"]:
+            return None
+        result = dict(self._budget)
+        result.update(policy=self._budget_policy, alpha_mode=self._alpha_mode,
+                      separate_color_target=self._separate_color_target,
+                      alpha_bit_depth=self._alpha_stream_depth,
+                      actual_ratio=result["total_alpha"] / max(1, result["total_color"]))
+        if "file_bytes" in result:
+            result["container_bytes"] = (result["file_bytes"] - result["video_packet_bytes"]
+                                         - result["audio_packet_bytes"])
+        return result
+
+    def _account_budget(self, stats: Any, packet_bytes: int = 0) -> None:
         """逐帧累计预算统计 + 超硬上限策略（审计任务 1/3/4）。"""
         b = self._budget
         if b is None or stats is None:
@@ -2851,6 +3431,12 @@ class ToposVideoEncoder:
         b['max_err'] = max(b['max_err'], int(stats.alpha_max_abs_error))
         b['frames'] += 1
         frame_ratio = alpha_b / max(1, color_b)
+        b["video_packet_bytes"] += packet_bytes
+        if b["frames"] == 1:
+            b["first_ratio"] = frame_ratio
+        if frame_ratio > b["peak_ratio"]:
+            b["peak_ratio"] = frame_ratio
+            b["peak_frame"] = b["frames"] - 1
         cumulative = b['total_alpha'] / max(1, b['total_color'])
         if (frame_ratio > b['cap'] or cumulative > b['cap']) and not b['overrun']:
             self._handle_budget_overrun(frame_ratio, cumulative)
@@ -2864,18 +3450,19 @@ class ToposVideoEncoder:
         b['overrun'] = True
         if self._budget_policy == 'continue':
             b['authorized'] = True
+        tier_id = (self._image_tier or self._tier).tier_id
         if self._alpha_mode == 1:
             msg = (
                 f"无损 Alpha（mode1）超预算硬上限——绝不自动降质："
                 f"alpha/color={frame_ratio:.3f}（累计 {cumulative:.3f}）"
-                f"cap={b['cap']:.2f} tier={self._tier.tier_id}"
+                f"cap={b['cap']:.2f} tier={tier_id}"
             )
         else:
             msg = (
                 f"Alpha 预算超硬上限：alpha/color={frame_ratio:.3f}"
                 f"（累计 {cumulative:.3f}）cap={b['cap']:.2f} "
                 f"target={b['target']:.2f} alpha_bit_depth=a{self._alpha_stream_depth}"
-                f"（mode2 已降至下限仍超）tier={self._tier.tier_id}"
+                f"（mode2 已降至下限仍超）tier={tier_id}"
             )
         if self._budget_policy == 'error':
             raise RuntimeError(
@@ -2883,6 +3470,9 @@ class ToposVideoEncoder:
                       "record=记录交付 / continue=授权交付）")
         if not self._budget_overrun_warned:
             self._budget_overrun_warned = True
+            if self._container_mode == "image_sequence":
+                logger.warning("%s，按 policy=%s 保留原定 Alpha 精度交付", msg, self._budget_policy)
+                return
             logger.warning(
                 "%s——按 policy=%s 交付，超限与最大误差将记入 tpcB 元数据",
                 msg, self._budget_policy)
@@ -2909,9 +3499,9 @@ class ToposVideoEncoder:
         })
         logger.info(
             "Topos encoder: alpha 预算 tier=%s mode=%d a%d 目标=%.2f 实际=%.2f "
-            "max_err=%d frames=%d%s", self._tier.tier_id, self._alpha_mode,
-            self._alpha_stream_depth, b['target'], actual, b['max_err'],
-            b['frames'],
+            "max_err=%d frames=%d alpha_bytes=%d color_bytes=%d first=%.5f peak=%.5f%s",
+            self._tier.tier_id, self._alpha_mode, self._alpha_stream_depth, b['target'], actual,
+            b['max_err'], b['frames'], b['total_alpha'], b['total_color'], b['first_ratio'], b['peak_ratio'],
             f"（超硬上限，policy={self._budget_policy} 交付）" if b['overrun'] else "",
         )
 
@@ -2919,6 +3509,14 @@ class ToposVideoEncoder:
         """DecodedFrame → codec 平面字节列表 [(Y, U, V[, A]) 的 tobytes]。"""
         pixel_format = str(getattr(frame, 'pixel_format', '') or '').lower()
         frame_planes = getattr(frame, 'planes', None) or ()
+
+        if self._companded_float:
+            from .topos_float import prepare_float_planes
+
+            return prepare_float_planes(frame, self._config.width, self._config.height,
+                                        self._stream_bit_depth, self._float_buffers,
+                                        primaries=self._cfg_fields["primaries"],
+                                        alpha=self._has_alpha, premultiplied=self._alpha_premult)
 
         # —— planar 直通（Topos 源 / 中间片再编码）：免转换 ——
         if getattr(frame, 'is_planar', False) or frame_planes:
@@ -2968,15 +3566,13 @@ class ToposVideoEncoder:
         if fmt is None:
             return None
 
-        # alpha 语义告警与 numpy 路径逐一对应（文案同源）
-        if self._has_alpha and nch == 3 and not self._opaque_alpha_warned:
-            self._opaque_alpha_warned = True
+        # alpha 语义告警与 numpy 路径逐一对应（文案同源）；AUD-33405 原子置位
+        if self._has_alpha and nch == 3 and self._claim_warn('_opaque_alpha_warned'):
             logger.warning(
                 "Topos encoder: 已选择 Alpha 输出但输入为 3 通道，"
                 "Alpha 以不透明写入"
             )
-        elif not self._has_alpha and nch == 4 and not self._drop_alpha_warned:
-            self._drop_alpha_warned = True
+        elif not self._has_alpha and nch == 4 and self._claim_warn('_drop_alpha_warned'):
             logger.warning(
                 "Topos encoder: packed 输入含第 4 通道但未选择 Alpha 输出"
                 "（非 Alpha 档），Alpha 通道被丢弃——如需保留请在导出设置"
@@ -3050,6 +3646,10 @@ class ToposVideoEncoder:
                 raise RuntimeError(
                     f"Topos encoder: CFA 流要求帧 pixel_format 为 "
                     f"topos_cfa12le/16le，得到 {pixel_format!r}（拒绝换头）")
+            if pixel_format != f"topos_cfa{self._stream_bit_depth}le":
+                raise RuntimeError(f"CFA bit depth mismatch: {pixel_format} → {self._stream_bit_depth}")
+            if (w, h) != (self._config.width, self._config.height):
+                raise RuntimeError(f"CFA source dimensions {w}x{h} do not match output")
             if len(frame_planes) != 4:
                 raise RuntimeError(
                     f"Topos encoder: CFA 输入须为 4 相位平面 R/Gr/Gb/B，"
@@ -3060,7 +3660,7 @@ class ToposVideoEncoder:
                     raise RuntimeError(
                         f"Topos encoder: CFA 相位平面 {i} 要求 uint16，"
                         f"得到 {p.dtype}")
-                if (p.shape[0], p.shape[1]) != (ph, pw):
+                if p.shape != (ph, pw):
                     raise RuntimeError(
                         f"Topos encoder: CFA 相位平面 {i} 几何 {p.shape} "
                         f"≠ 期望 ({ph}, {pw})（ceil(W/2)×ceil(H/2)）")
@@ -3079,16 +3679,23 @@ class ToposVideoEncoder:
                         f"(max={p_max} > {full_scale}，"
                         f"{self._stream_bit_depth}-bit 流)——位深错配请对齐 "
                         f"pix_fmt（topos_cfa{self._stream_bit_depth}le）")
-            frame_planes = tuple(np.ascontiguousarray(q) for q in frame_planes)
             if self._has_alpha:
                 raise RuntimeError(
                     "Topos encoder: RAW 输出不接受 Alpha 平面（TRAW 与 "
                     "alpha 互斥）")
-            return [q.tobytes() for q in frame_planes]
+            # The synchronous native binding retains these arrays until the
+            # encoder returns. Views into a decoder pool therefore stay leased.
+            if self._copy_cfa_planes or self._gop_seg:
+                return [q.tobytes() for q in frame_planes]
+            return [np.require(q, requirements=("C", "A")) for q in frame_planes]
 
         # R4.2/R4.3：pf≠0（4:4:4/GBR）第 2/3 平面全宽；4:2:2 保持 ceil(w/2)
         cw = w if self._stream_pixel_format != 0 else (w + 1) // 2
 
+        # The pass-through lists below describe integer samples only. HALF
+        # needs the float-to-code mapping performed by the packed input path.
+        if self._half_float:
+            raise RuntimeError("Topos encoder: HALF 图片序列需要浮点 RGB(A) 输入，无法直通整数平面")
         allowed = _PLANAR_FMT_3 if len(frame_planes) < 4 else _PLANAR_FMT_4
         if pixel_format not in allowed:
             raise RuntimeError(
@@ -3263,8 +3870,7 @@ class ToposVideoEncoder:
                     a16 = (a.astype('<u4') << self._alpha_shift).astype('<u2')
                     planes.append(np.ascontiguousarray(a16))
             else:
-                if not self._opaque_alpha_warned:
-                    self._opaque_alpha_warned = True
+                if self._claim_warn('_opaque_alpha_warned'):
                     logger.warning(
                         "Topos encoder: 已选择 Alpha 输出但输入无第 4 平面，"
                         "该帧 Alpha 以不透明写入"
@@ -3272,8 +3878,7 @@ class ToposVideoEncoder:
                 planes.append(np.full(
                     (h, w), ((1 << self._alpha_bit_depth) - 1) << self._alpha_shift,
                     dtype='<u2'))
-        elif has_alpha_plane and not self._drop_alpha_warned:
-            self._drop_alpha_warned = True
+        elif has_alpha_plane and self._claim_warn('_drop_alpha_warned'):
             logger.warning(
                 "Topos encoder: 输入含 Alpha 平面但未选择 Alpha 输出（非 Alpha "
                 "档），Alpha 平面被丢弃——如需保留请在导出设置勾选 Alpha"
@@ -3317,6 +3922,24 @@ class ToposVideoEncoder:
                 "Topos encoder: float-* 有损图片档不接受 Inf/NaN；"
                 "请先清理特殊值，或使用显式 HALF/固定 QP 工作流并验证往返"
             )
+        if (self._half_float and self._container_mode == "image_sequence"
+                and data.shape[:2] == (h, w)
+                and pixel_format.startswith(("rgb", "bgr"))
+                and data.dtype in (np.float16, np.float32)):
+            from .topos_image_binding import get_image_codec
+
+            planes = get_image_codec().packed_to_half_codes(
+                data, bgr=pixel_format.startswith("bgr"), alpha=self._has_alpha)
+            if planes is not None:
+                if self._has_alpha and data.shape[2] == 3 and self._claim_warn('_opaque_alpha_warned'):
+                    logger.warning("Topos encoder: 已选择 Alpha 输出但输入为 3 通道，"
+                                   "Alpha 以不透明写入（half 1.0）")
+                elif not self._has_alpha and data.shape[2] == 4 and self._claim_warn('_drop_alpha_warned'):
+                    logger.warning("Topos encoder: packed 输入含第 4 通道但未选择 Alpha 输出"
+                                   "（非 Alpha 档），Alpha 通道被丢弃——如需保留请在导出设置"
+                                   "勾选 Alpha")
+                return planes
+
         # —— P1-12：u8/u16 packed → native 融合转换（逐位一致于下方 numpy
         #    参考；float 输入与不支持布局继续走原路径）——
         native = self._try_native_packed(data, pixel_format, h, w)
@@ -3337,10 +3960,10 @@ class ToposVideoEncoder:
                 # 量化天花板可见地裁剪并显式警告，不做编码器内部无条件
                 # [0,1] 静默裁剪。
                 rgbf = np.clip(data.astype(np.float32), 0.0, None)
-                if not self._float_range_warned and rgbf.ndim == 3:
+                if rgbf.ndim == 3:
                     mx = float(np.max(rgbf[..., :3]))
-                    if mx > 1.0 + 1e-6:
-                        self._float_range_warned = True
+                    # AUD-33405: 原子 check-and-set（阈值命中才消耗告警权）
+                    if mx > 1.0 + 1e-6 and self._claim_warn('_float_range_warned'):
                         logger.warning(
                             "Topos encoder: 浮点输入存在 >1.0 值（max=%.4f）——"
                             "浮点契约为信号域 [0,1]（OETF 须由调用方完成，场景"
@@ -3400,8 +4023,7 @@ class ToposVideoEncoder:
                 if data.shape[2] == 4:
                     a = _half_plane(rgbf[..., 3])
                 else:
-                    if not self._opaque_alpha_warned:
-                        self._opaque_alpha_warned = True
+                    if self._claim_warn('_opaque_alpha_warned'):
                         logger.warning(
                             "Topos encoder: 已选择 Alpha 输出但输入为 3 通道，"
                             "Alpha 以不透明写入（half 1.0）"
@@ -3416,16 +4038,14 @@ class ToposVideoEncoder:
                                 a_nmax).astype('<u4')
                     a = (a << self._alpha_shift).astype('<u2')
                 else:
-                    if not self._opaque_alpha_warned:
-                        self._opaque_alpha_warned = True
+                    if self._claim_warn('_opaque_alpha_warned'):
                         logger.warning(
                             "Topos encoder: 已选择 Alpha 输出但输入为 3 通道，"
                             "Alpha 以不透明写入"
                         )
                     a = np.full((h, w), a_nmax << self._alpha_shift, dtype='<u2')
                 planes.append(np.ascontiguousarray(a))
-        elif data.shape[2] == 4 and not self._drop_alpha_warned:
-            self._drop_alpha_warned = True
+        elif data.shape[2] == 4 and self._claim_warn('_drop_alpha_warned'):
             logger.warning(
                 "Topos encoder: packed 输入含第 4 通道但未选择 Alpha 输出"
                 "（非 Alpha 档），Alpha 通道被丢弃——如需保留请在导出设置"
@@ -3478,7 +4098,7 @@ class ToposImageSequenceEncoder(ToposVideoEncoder):
 
     def __init__(self, output_dir: str, config: Any,
                  slice_threads: Optional[int] = None,
-                 slice_rows: int = 16) -> None:
+                 slice_rows: Optional[int] = None) -> None:
         # M2-F8：``profile`` 命中图片档位注册表（'422-high' / 'float-ultra' /
         # 'raw12-4'…）→ 按注册表 coerce pix_fmt/qp（与 CLI --tier 同锚）；
         # 未命中（None/视频档名/空）保持既有视频档路径，历史调用零漂移。
@@ -3486,12 +4106,26 @@ class ToposImageSequenceEncoder(ToposVideoEncoder):
             getattr(config, 'profile', None))
         if self._image_tier is not None:
             config = self._coerce_config_for_image_tier(config)
+        if slice_rows is None:
+            slice_rows = 16
+            if self._image_tier is not None and self._image_tier.sample_kind == "companded":
+                from .topos_float import float_image_slice_rows
+
+                slice_rows = float_image_slice_rows(int(config.width), int(config.height))
+        elif not 0 <= slice_rows <= 255:
+            raise ValueError("Topos image slice_rows must be in [0, 255]")
         super().__init__(
             output_dir, config,
             slice_threads=slice_threads,
             slice_rows=slice_rows,
             container_mode="image_sequence",
         )
+        if self._companded_float:
+            # The input remains scene-linear. Only the TPIC payload uses compact codes.
+            self._float_buffers = queue.LifoQueue(maxsize=1)
+            self._aq_on = False  # All three planes carry color channels, no chroma-only offset.
+            self._stream_bit_depth = self._image_tier.bit_depth
+            self._color_full_scale = (1 << self._stream_bit_depth) - 1
         if self._image_tier is not None and self._image_tier.family == 'raw':
             # R1（M3）：TRAW 帧头 profile 7（pf3 CFA；视频档协商域无 7）
             self._native_profile = 7
@@ -3505,10 +4139,20 @@ class ToposImageSequenceEncoder(ToposVideoEncoder):
             raise ValueError(
                 f"Topos encoder: RAW 档 {tier.tier_id!r} 不支持 Alpha"
                 f"（TRAW 与 alpha 互斥，native 编码域契约）——请关闭 Alpha 输出")
+        if tier.sample_kind == 'float' and bool(getattr(config, 'has_alpha', False)):
+            raise ValueError(f"Topos {tier.tier_id} image sequences do not support Alpha")
         video_tier = self._IMAGE_TIER_VIDEO_TIER[tier.family]
+        pix_fmt = tier.delivery_pix_fmt(has_alpha=bool(getattr(config, "has_alpha", False)))
+        if tier.family in ("int422", "int444") and bool(getattr(config, "has_alpha", False)):
+            # Independent images cannot probe a MOV-wide alpha budget. Keep
+            # the requested alpha precision, defaulting to lossless 16-bit.
+            explicit = _ALPHA_DEPTH_RE.search(str(getattr(config, "pix_fmt", "")).strip().lower())
+            depth = explicit.group(1) if explicit else "16"
+            layout = "yuva422p" if tier.family == "int422" else "gbrap"
+            pix_fmt = f"topos_{layout}{tier.bit_depth}a{depth}"
         if not hasattr(config, '_replace') and dataclasses.is_dataclass(config):
             updates = dict(
-                pix_fmt=tier.pix_fmt,
+                pix_fmt=pix_fmt,
                 profile=video_tier,
                 crf=int(tier.qp),   # 图片档位 qp 即质量锚（CQ 语义）
             )

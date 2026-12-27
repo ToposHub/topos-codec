@@ -1,6 +1,6 @@
-# libtopos_codec — Native 核心（V1 Preview：Intra 10/12-bit 4:2:2/4:4:4/GBR 帧内（V1 Preview））
+# Topos Codec 原生核心
 
-Topos Video Codec 的 C11 核心工程。
+视频和图片共用 C11 编解码库。阅读[视频白皮书](Topos_Codec_白皮书.md)或[图片白皮书](Topos_Image_白皮书.md)可查看格式选择、接入示例和实测结果。
 
 **写域（V 代际收纳 2026-09-13，ADR-C046）**：`reserved[0]`（`--entropy` /
 `entropy_mode`）合法域收缩为 **{0=V1, 1=V2-VLC, 8=V7-R2（产品默认）,
@@ -20,41 +20,27 @@ Windows 本机 4K 4444→2K 422 原生缩放的后续执行表见
 > [Topos_Codec_Whitepaper.md](Topos_Codec_Whitepaper.md)（English）。
 > 规范/ADR/基准报告见 [docs/](docs/)。
 
-## 档位速览（V1 Preview 全七帧内档 + RAW 档可用）
+## 视频档位速览
 
-422 Proxy / LT / 422 / 422 HQ 共享同一 4:2:2 码流 profile（profile=3），区别只在
-目标码率与 Alpha 策略；4444（profile=5）与 4444 XQ（profile=6）是独立码流
-profile；422 LP（v1.8 帧间档，ADR-C056）为帧间微 GOP（zero-motion IP-2，
-载体 V7-R3），固定锚 qp72、no-alpha、无码控。帧内档全部可选携带 Alpha
-（a8/a10/a12/a16），LP 显式 no-alpha。Topos RAW（M4，ADR-C058）= 视频 RAW
-产品线：bitstream profile 7（TRAW，CFA 相位平面）+ 容器 tier 8，位深 ×
-比率 12 档（`raw12-2…16` / `raw16-2…16`，锚点与图片 RAW 共表），全 I 帧、
-no-alpha、比率档为 CQ 语义。
+七个帧内中间片档位允许独立取帧和可选 Alpha。422 LP 采用 IP-2 帧间编码，RAW 使用 Bayer 相位平面，两者均不带 Alpha。详见[视频白皮书](Topos_Codec_白皮书.md#choose)。
 
 | 档位 | 像素格式 | 位深 | ≈1080p25 | ≈2160p25 (4K) | 主要用途 |
 | --- | --- | --- | ---: | ---: | --- |
-| Topos 422 Proxy | YUV 4:2:2 | 10 | 15 Mbps | 60 Mbps | 离线代理、远程剪辑 |
-| Topos 422 LT | YUV 4:2:2 | 10 | 49 Mbps | 195 Mbps | 轻量中间缓存、粗剪 |
-| Topos 422（默认档） | YUV 4:2:2 | 10 | 78 Mbps | 312 Mbps | 常规剪辑、渲染缓存 |
-| Topos 422 HQ | YUV 4:2:2 / 4:4:4 / GBR | 10/12/16 | 132 Mbps | 529 Mbps | 调色、中间母版 |
+| Topos 422 Net Proxy | YUV 4:2:2 | 10 | 15.1 Mbps | 60.4 Mbps | 低带宽审片 |
+| Topos 422 Proxy | YUV 4:2:2 | 10 | 33.4 Mbps | 133.7 Mbps | 离线代理、远程剪辑 |
+| Topos 422 LT | YUV 4:2:2 | 10 | 70.1 Mbps | 280.4 Mbps | 轻量中间缓存、粗剪 |
+| Topos 422（默认档） | YUV 4:2:2 | 10 | 109.5 Mbps | 437.9 Mbps | 常规剪辑、渲染缓存 |
+| Topos 422 HQ | YUV 4:2:2 / 4:4:4 / GBR | 10/12/16 | 163.3 Mbps | 653.3 Mbps | 调色、中间母版 |
 | Topos 4444 | YUV/GBR 4:4:4 | 10/12/16 | 221 Mbps | 884 Mbps | VFX、动态图形、合成 |
-| Topos 4444 XQ | YUV/GBR 4:4:4 | 12 | 326 Mbps | 1304 Mbps | 高宽容度 HDR、多代制作 |
-| Topos 422 LP（帧间档） | YUV 4:2:2 | 10 | 42–64 Mbps（锚定） | 168–256 Mbps | 实时粗剪缓存、快速转码 |
+| Topos 4444 XQ | YUV/GBR 4:4:4 | 12 | 326.0 Mbps | 1303.8 Mbps | 高宽容度 HDR、多代制作 |
+| Topos 422 LP（帧间档） | YUV 4:2:2 | 10 | QP 72 | QP 72 | 实时粗剪缓存、快速转码 |
 | Topos RAW（视频 RAW） | CFA 相位平面 | 12/16 | 比率档 12 选（CQ） | 同左（比率语义） | 相机 RAW 中间片（debayer 在应用层） |
 
-码率为 1080p25 / 2160p25 的档位目标值，随分辨率与帧率线性缩放
-（`码率 ≈ bpp × 宽 × 高 × fps`）；任意档位也可用固定 QP（0–95，v1.5 域）
-替代目标码率。
-参考数据率区间、Alpha 预算与码流 profile 字节等完整规格见白皮书 §4；档位
-声明单一来源：`src/shared/codec/topos_profiles.py`（主仓库）/
-`python/topos_codec/topos_profiles.py`（发布包）。
+表中帧内目标码率按 `bpp × 宽 × 高 × fps` 估算。详见[码率与 Alpha 预算](Topos_Codec_白皮书.md#budget)和[预设定义](../python/topos_codec/topos_profiles.py)。
 
 ## 图片格式（.toos）速览
 
-`.toos`（Topos Image）是构建在本内核之上的静态图片中间格式：TPIM 信封 +
-一个完整 TPIC 帧内包，像素编解码 **100% 复用同一套 libtopos_codec 核心**
-（规范冻结"禁止第二实现"）。GBR 4:4:4 直通、alpha 显式三态（straight A16
-无损 / premultiplied 有界）、原子写、渲染序列一等支持；解码比 PNG 快 2.3×。
+`.toos` 在 TPIM 文件中保存一个完整的 TPIC 帧内包。颜色和 Alpha 的解释取决于图像 Profile 与样本域。参见[文件结构](Topos_Image_白皮书.md#format)和[五档 FLOAT 实验](Topos_Image_白皮书.md#example)。
 
 > **图片白皮书**：[Topos_Image_白皮书.md](Topos_Image_白皮书.md)（中文） ·
 > [Topos_Image_Whitepaper.md](Topos_Image_Whitepaper.md)（English）
@@ -67,23 +53,20 @@ no-alpha、比率档为 CQ 语义。
 | Topos 422 Ultra（默认） | YUV 4:2:2 10-bit | 2.86 | 视觉无损级 |
 | Topos 444 High | GBR 4:4:4 10-bit | 1.30 | 全色度合成收缩档 |
 | Topos 444 Ultra | GBR 4:4:4 10-bit | 3.40 | 全色度视觉无损级 |
+| TOPOS FLOAT Proxy / LT / Standard / HQ / XQ | GBR 10/12-bit 压扩，可选无损 binary16 Alpha | 0.50–3.03 | 场景线性 HDR（qp 76/72/72/67/64） |
 | toos Low/Medium/High/Ultra 16bit float | GBR float16 | 0.38–5.75 | 浮点中间片（HDR 线性合成；qp 82/72/58/44，视觉透明至审片代理） |
 | Topos RAW 12-bit 2:1 … 16:1 | CFA 12-bit Log | 名义 2.07–0.26 | 相机 RAW 制作档（qp 45/59/64/66/68/70，默认 4:1） |
 | Topos RAW 16-bit 2:1 … 16:1 | CFA 16-bit Linear | 名义 2.07–0.26 | 相机 RAW 归档档（qp 51/72/76/78/80/82，默认 4:1） |
 
-数学无损走 `--qp 28`（10-bit）、`--half --qp 20/32`（浮点域，spec §15）或
-PNG/EXR 无损容器；RAW 比率档名为 CQ 定位标签（体积随内容浮动）。全 22 档
-规格、命名规则（N-1~N-8）、色彩模式矩阵、alpha 语义与序列语法见图片白皮书
-（档位取名单一来源：主仓库 `src/shared/codec/topos_profiles.py`
-`TOPOS_IMAGE_TIERS` 注册表）。
+[全部 27 档](Topos_Image_白皮书.md#tiers)的参数见[图片预设清单](../docs/image/capability_manifest.json)。RAW 比率是质量标签，实际体积随素材变化。
 
 > **状态（2026-08-30 审计纠偏 + R4.1–R4.4 + v1.8 LP/浮点/RAW）**：当前交付为
 > **V1 Preview**——稳定的受限核心（10/**12**/**16**-bit YUV 4:2:2/**4:4:4/GBR**
-> 帧内 + 帧间 LP 档 + TPIC MOV + TRAW/HALF 图片档 + C ABI/SDK + 健壮性门禁），
+> 帧内 + 帧间 LP 档 + TPIC MOV + TRAW/HALF/FLOAT 图片档 + C ABI/SDK + 健壮性门禁），
 > 不是完整 V2.0（跨平台发布未闭合，见
 > `docs/Topos_V2.0_完成度审计与整改计划_2026-08-30.md`，范围冻结
 > ADR-C011）。Proxy/LT/Standard/HQ 为应用层质量预设
->（`src/shared/codec/topos_profiles.py`），非独立 bitstream profile；
+>（`python/topos_codec/topos_profiles.py`），非独立 bitstream profile；
 > 产品外部显示名与业界常见中间片档位命名对齐（Topos 422 Proxy/LT/422/HQ、
 > Topos 4444、Topos 4444 XQ、Topos 422 LP），便于跨工作流映射；内部 tier_id
 > 与 profile 字节不受影响。
@@ -93,14 +76,8 @@ YUV 4:4:4/GBR 枚举扩展 + profile 5/6 激活，R4.1–R4.4）
 与 `docs/container_spec_v1.md`（MOV 容器 v1.2：v1 冻结 + R3 追加可选
 tpcB 预算元数据 atom + R5 冻结支持矩阵与非目标），决策见 `docs/ADR-C001…C014`（C-011…C-017
 为审计整改 R0–R3），画质/速度报告见
-`docs/quality_report_scalar.md`。应用层接入：解码（阶段 6）
-`src/shared/media/topos_source.py`（ToposMediaSource + factory 内容路由）；
-Alpha 渲染链（阶段 7）`src/shared/video/yuv_gpu_upload.py`（第四平面 GPU
-上传/shader 采样，报告见 `docs/alpha_pipeline_report.md`）；编码与
-Deliver（阶段 8）`src/shared/export/topos_encoder.py`（ToposVideoEncoder）+
-`src/shared/codec/topos_profiles.py`（七档 capability schema + 图片 22 档注册表）+ 8 处 UI/任务
-登记 + TPIC 磁盘代理自研链（`src/shared/media/proxy_generator.py`）。SIMD/熵
-优化/slice 并行（阶段 9）`src/simd/`（AVX2/NEON 内核 + 运行时分发）与
+`docs/quality_report_scalar.md`。Python 接口见 [SDK 文档](../docs/SDK.md)和[图片 SDK](../docs/image/SDK.md)。
+SIMD/熵优化/slice 并行（阶段 9）`src/simd/`（AVX2/NEON 内核 + 运行时分发）与
 `src/common/tpool.c`（R6 起为**常驻有界线程池**，静态条带语义不变），性能
 报告见 `docs/perf_report_stage9.md`（1080p 编码 4.0× / 解码 6.8×，
 bit-exact 门禁全绿）。审计整改 R6（性能门槛）：熵符号层 zigzag 序融合
@@ -154,24 +131,24 @@ build/              构建产物（gitignored）
 ## 一键构建 + 测试（Debug / ASan / UBSan / TSan / Fuzz + 绑定冒烟）
 
 ```bash
-bash native/topos_codec/run_tests.sh            # 全部（五配置 + 符号表钉死 + CLI 链路 + ffprobe oracle + SDK 示例 + Python 绑定/阶段 6-10 接入）
-bash native/topos_codec/run_tests.sh --skip-python
+bash native/run_tests.sh            # 全部（五配置 + 符号表钉死 + CLI 链路 + ffprobe oracle + SDK 示例 + Python 绑定/阶段 6-10 接入）
+bash native/run_tests.sh --skip-python
 ```
 
 手动单个配置：
 
 ```bash
-cmake -S native/topos_codec -B native/topos_codec/build/debug -DCMAKE_C_COMPILER=clang
-cmake --build native/topos_codec/build/debug -j
-(cd native/topos_codec/build/debug && ctest --output-on-failure)
+cmake -S native -B native/build/debug -DCMAKE_C_COMPILER=clang
+cmake --build native/build/debug -j
+(cd native/build/debug && ctest --output-on-failure)
 ```
 
 速度/画质测量用 Release 构建（Debug -O0 数字无意义）：
 
 ```bash
-cmake -S native/topos_codec -B native/topos_codec/build/release -DCMAKE_BUILD_TYPE=Release
-cmake --build native/topos_codec/build/release -j
-./build/release/topos_quality report
+cmake -S native -B native/build/release -DCMAKE_BUILD_TYPE=Release
+cmake --build native/build/release -j
+./native/build/release/topos_quality report
 ```
 
 ## 编码/解码（公共 ABI 摘要）

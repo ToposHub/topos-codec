@@ -4,7 +4,7 @@
 （python/topos_codec/topos_binding.py）接入的开发方。
 
 运行（仓库内，需已构建 native 库）：
-    TOPOS_CODEC_LIB=native/build/debug/libtopos_codec.dylib \
+    TOPOS_CODEC_LIB=build/topos_codec.dylib \
         python3 native/examples/topos_roundtrip.py
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ import tempfile
 
 sys.path.insert(
     0,
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "src"),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "python"),
 )
 
 from topos_codec import topos_binding  # noqa: E402

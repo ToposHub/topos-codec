@@ -12,6 +12,8 @@
 
 #include "codec/deblock.h"
 #include "common/tpool.h"
+#include "simd/dispatch.h"
+#include "topos_codec.h"
 #include "transform/quant.h"
 
 #include <stdlib.h>
@@ -423,6 +425,147 @@ static void par_eq_serial(uint32_t unit)
     free(c);
 }
 
+static void test_planes_match_serial_bands(void)
+{
+    const uint32_t stride = 656u;
+    const uint32_t height = 256u;
+    const size_t plane_samples = (size_t)stride * height;
+    const size_t bytes = 3u * plane_samples * sizeof(uint16_t);
+    uint16_t* serial = (uint16_t*)malloc(bytes);
+    uint16_t* parallel = (uint16_t*)malloc(bytes);
+    MT_CHECK(serial != NULL && parallel != NULL);
+    if (serial == NULL || parallel == NULL) { free(serial); free(parallel); return; }
+    tc_deblock_plane_view a[3];
+    tc_deblock_plane_view b[3];
+    for (uint32_t p = 0u; p < 3u; ++p) {
+        const uint32_t width = p == 0u ? 640u : 320u;
+        a[p] = (tc_deblock_plane_view){serial + p * plane_samples, (int32_t)stride, width, height};
+        b[p] = (tc_deblock_plane_view){parallel + p * plane_samples, (int32_t)stride, width, height};
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < stride; ++x) {
+                a[p].pix[y * stride + x] = x >= width ? 1000u :
+                    (uint16_t)(300u + 10u * p + 2u * (((x / 8u) + (y / 8u)) % 2u));
+            }
+        }
+    }
+    memcpy(parallel, serial, bytes);
+    tc_deblock_planes(a, 3u, 65u, TC_QPTBL_REFINED, BD, 1u);
+    tc_deblock_planes(b, 3u, 65u, TC_QPTBL_REFINED, BD, TC_SLICE_MAX_THREADS);
+    MT_CHECK(memcmp(serial, parallel, bytes) == 0);
+    MT_CHECK(b[0].pix[7] != 300u);
+    MT_CHECK_EQ_U64(b[1].pix[320u], 1000u);
+    free(serial);
+    free(parallel);
+}
+
+static void test_simd_matches_scalar(void)
+{
+    enum { WIDTH = 72, HEIGHT = 48, PITCH = 77 };
+    uint16_t ref[HEIGHT * PITCH], simd[HEIGHT * PITCH];
+    const int32_t old_mode = tc_dev_simd_mode();
+    uint32_t seed = 193156u;
+    for (uint8_t depth = 8u; depth <= 16u; depth += 2u) {
+        const uint32_t maxv = (1u << depth) - 1u;
+        for (uint32_t unit = 4u; unit <= 8u; unit += 4u) {
+            for (uint32_t mode = 0; mode < 4u; ++mode) {
+                for (uint32_t y = 0u; y < HEIGHT; ++y) {
+                    for (uint32_t x = 0u; x < PITCH; ++x) {
+                        seed = seed * 1664525u + 1013904223u;
+                        const uint32_t tile = (5u * (x / unit) + 3u * (y / unit)) % 17u;
+                        uint16_t value = (uint16_t)(maxv / 2u + tile + (seed >> 30u));
+                        if (mode == 1u) { value = (uint16_t)(maxv - 8u + tile); }
+                        if (mode == 2u) { value = (uint16_t)(seed >> 16u); }
+                        if (mode == 3u && x > 20u && x < 35u) { value = UINT16_MAX; }
+                        ref[y * PITCH + x] = x < WIDTH ? value : UINT16_MAX;
+                    }
+                }
+                memcpy(simd, ref, sizeof(ref));
+                tc_dev_set_simd_mode(TC_SIMD_SCALAR);
+                tc_deblock_plane_scaled(ref, PITCH, WIDTH, HEIGHT, 86u,
+                                        TC_QPTBL_REFINED, depth, unit);
+                tc_dev_set_simd_mode(TC_SIMD_AUTO);
+                tc_deblock_plane_scaled(simd, PITCH, WIDTH, HEIGHT, 86u,
+                                        TC_QPTBL_REFINED, depth, unit);
+                MT_CHECK(memcmp(ref, simd, sizeof(ref)) == 0);
+            }
+        }
+    }
+    tc_dev_set_simd_mode(old_mode);
+}
+
+static void test_simd_mixed_gates_and_range_fallback(void)
+{
+    enum { WIDTH = 104, HEIGHT = 16, PITCH = 109 };
+    const int32_t old_mode = tc_dev_simd_mode();
+    const uint32_t qps[] = {0u, 65u, 86u, TC_QP_MAX};
+    uint16_t ref[HEIGHT * PITCH], simd[HEIGHT * PITCH];
+    for (uint8_t depth = 8u; depth <= 12u; ++depth) {
+        const uint16_t top = (uint16_t)((1u << depth) - 1u);
+        const uint16_t invalid = (uint16_t)(top + 1u);
+        /* Mix both signs, outer-tap clipping, opposite-signed corrections,
+         * and steps just below/at the maximum alpha in the same rows.
+         * A flat out-of-range edge must still clamp in the scalar tail. */
+        const uint16_t taps[][4] = {
+            {0, 4, 0, 0}, {top, (uint16_t)(top - 4u), top, top},
+            {52, 51, 52, 51}, {100, 105, 107, 112},
+            {119, 117, 112, 109}, {0, 0, top, top},
+            {50, 50, 97, 97}, {50, 50, 98, 98},
+            {20, 20, 16, 16}, {98, 103, 101, 96},
+            {invalid, invalid, invalid, invalid}, {0, 0, 2, 2},
+        };
+        for (size_t q = 0u; q < sizeof(qps) / sizeof(qps[0]); ++q) {
+            memset(ref, 0xff, sizeof(ref));
+            for (size_t y = 0u; y < HEIGHT; ++y) {
+                for (size_t x = 0u; x < WIDTH; ++x) { ref[y * PITCH + x] = 128u; }
+            }
+            for (size_t i = 0u; i < sizeof(taps) / sizeof(taps[0]); ++i) {
+                /* Exercise each orientation outside the other pass's window. */
+                const size_t col = 8u * (i / 4u) + 2u + i % 4u;
+                for (size_t j = 0u; j < 4u; ++j) {
+                    ref[2u * PITCH + 8u * i + 6u + j] = taps[i][j];
+                    ref[(6u + j) * PITCH + col] = taps[i][j];
+                }
+            }
+            memcpy(simd, ref, sizeof(ref));
+            tc_dev_set_simd_mode(TC_SIMD_SCALAR);
+            tc_deblock_plane(ref, PITCH, WIDTH, HEIGHT, qps[q], TC_QPTBL_CLASSIC, depth);
+            tc_dev_set_simd_mode(TC_SIMD_AUTO);
+            tc_deblock_plane(simd, PITCH, WIDTH, HEIGHT, qps[q], TC_QPTBL_CLASSIC, depth);
+            MT_CHECK(memcmp(ref, simd, sizeof(ref)) == 0);
+            MT_CHECK_EQ_U64(simd[2u * PITCH + 88u], top);
+            MT_CHECK_EQ_U64(simd[8u * PITCH + 20u], top);
+            MT_CHECK_EQ_U64(simd[2u * PITCH + 96u], 1u);
+            MT_CHECK_EQ_U64(simd[8u * PITCH + 21u], 1u);
+        }
+    }
+    tc_dev_set_simd_mode(old_mode);
+}
+
+static void test_slice_filter_clips_coded_rows(uint32_t unit)
+{
+    enum { WIDTH = 72, PITCH = 77, STORAGE_ROWS = 56 };
+    const uint32_t height = unit * 6u;
+    uint16_t ref[STORAGE_ROWS * PITCH], stripes[STORAGE_ROWS * PITCH];
+    for (uint32_t y = 0; y < STORAGE_ROWS; ++y) {
+        for (uint32_t x = 0; x < PITCH; ++x) {
+            ref[y * PITCH + x] = y < height && x < WIDTH
+                ? (uint16_t)(400u + 8u * ((x / unit + y / unit) % 2u)) : UINT16_MAX;
+        }
+    }
+    memcpy(stripes, ref, sizeof(ref));
+    const tc_deblock_plane_view plane = {stripes, PITCH, WIDTH, height};
+    const int32_t old_mode = tc_dev_simd_mode();
+    tc_dev_set_simd_mode(TC_SIMD_SCALAR);
+    tc_deblock_plane_scaled(ref, PITCH, WIDTH, height, 82u, TC_QPTBL_CLASSIC, BD, unit);
+    tc_dev_set_simd_mode(old_mode);
+    tc_deblock_slice_band(&plane, 0u, 3u, 82u, TC_QPTBL_CLASSIC, BD, unit, 0);
+    tc_deblock_slice_band(&plane, 3u, 4u, 82u, TC_QPTBL_CLASSIC, BD, unit, 0);
+    tc_deblock_slice_band(&plane, 6u, 1u, 82u, TC_QPTBL_CLASSIC, BD, unit, 0);
+    tc_deblock_slice_band(&plane, 3u, 4u, 82u, TC_QPTBL_CLASSIC, BD, unit, 1);
+    tc_deblock_slice_band(&plane, 6u, 1u, 82u, TC_QPTBL_CLASSIC, BD, unit, 1);
+    MT_CHECK(memcmp(ref, stripes, sizeof(ref)) == 0);
+}
+
 void test_deblock_main(void)
 {
     /* ---- 表变体：经典表 = 旧访问器；细化表 qp≤63 一致、64..95 更细、
@@ -469,6 +612,11 @@ void test_deblock_main(void)
     test_scaled_domain();
     par_eq_serial(8u);
     par_eq_serial(4u);
+    test_planes_match_serial_bands();
+    test_simd_matches_scalar();
+    test_simd_mixed_gates_and_range_fallback();
+    test_slice_filter_clips_coded_rows(8u);
+    test_slice_filter_clips_coded_rows(4u);
 }
 
 int main(void)

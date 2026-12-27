@@ -81,6 +81,18 @@ int32_t tc_v7b_frame_decode(const uint8_t* packet, size_t packet_size,
                             topos_frame_output* out_info,
                             tc_v7b_decode_stats* stats);
 
+/* 同 tc_v7b_frame_decode，另接解码请求 flags（TC_DECODE_FLAG_* 位或）。
+ * 本路径只解释 NO_DEBLOCK（跳过 FULL 交付的输出去块）；其余位忽略。
+ * 无请求上下文的老入口（mov sample / 传统 context）走上面的包装（flags=0，
+ * 行为不变）。 */
+int32_t tc_v7b_frame_decode_ex(const uint8_t* packet, size_t packet_size,
+                               uint32_t max_dim, tc_v7b_decode_mode mode,
+                               uint32_t flags,
+                               uint16_t* const planes_out[TC_FRAME_MAX_PLANES],
+                               const size_t strides[TC_FRAME_MAX_PLANES],
+                               topos_frame_output* out_info,
+                               tc_v7b_decode_stats* stats);
+
 /* Read only the bounded base and resample that base to the requested preview
  * grid. The source-resolution residual layer is never touched. */
 int32_t tc_v7b_frame_decode_reduced(const uint8_t* packet, size_t packet_size,

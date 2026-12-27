@@ -21,7 +21,11 @@ enum {
 static uint64_t now_ns(void)
 {
     struct timespec ts;
-    (void)timespec_get(&ts, TIME_UTC);
+#if defined(__MINGW32__) && !defined(TIME_UTC)
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) { exit(EXIT_FAILURE); }
+#else
+    if (timespec_get(&ts, TIME_UTC) != TIME_UTC) { exit(EXIT_FAILURE); }
+#endif
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 

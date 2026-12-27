@@ -26,6 +26,27 @@ bool tci_chunk_limit(uint32_t type, uint64_t* limit);
 /* type 是否为 v1 writer 拒绝产出的预留 FourCC */
 bool tci_chunk_reserved(uint32_t type);
 
+/* FLOAT mode 1 stores binary16 alpha bits verbatim. Positive finite
+ * values through 1.0 are ordered by bit pattern. Both signs of zero are
+ * valid. Check only visible samples so padded output strides are safe. */
+static inline bool tci_float_alpha_valid(const uint16_t* alpha, size_t stride,
+                                         size_t width, size_t height)
+{
+    if (!stride) { stride = width; }
+    if (!alpha || !width || !height || stride < width ||
+        stride > SIZE_MAX / sizeof(*alpha) / height) { return false; }
+    for (size_t y = 0; y < height; ++y) {
+        const uint16_t* row = alpha + y * stride;
+        unsigned invalid = 0;
+        for (size_t x = 0; x < width; ++x) {
+            const uint16_t value = row[x];
+            invalid |= (unsigned)(value > 0x3c00u && value != 0x8000u);
+        }
+        if (invalid) { return false; }
+    }
+    return true;
+}
+
 /* —— preamble（64B） —— */
 int32_t tci_pack_preamble(const topos_image_preamble* p, uint8_t out[TC_IMG_PREAMBLE_SIZE]);
 /* 解包 + 全字段规则（magic/file_size/preamble_size/entry_size/count/flags/

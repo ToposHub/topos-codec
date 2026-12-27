@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,7 +36,9 @@ class _Frame:
 def test_sixteen_bit_movie_roundtrip(
     tmp_path: Path, tier: str, pixel_format: str, pixel_enum: int,
 ) -> None:
-    if not any(path.is_file() for path in candidate_library_paths()):
+    if not os.environ.get("TOPOS_CODEC_LIB") and not any(
+        path.is_file() for path in candidate_library_paths()
+    ):
         pytest.skip("TOPOS native 库未构建")
     width, height = 96, 64
     x = np.arange(width, dtype=np.uint16)[None, :]

@@ -77,6 +77,9 @@ typedef struct tc_color_store_ctx {
     int64_t f_clamp;
     uint32_t w0;       /* M4：DC-only 快路的 W[0] 权重（每 slice 一次取出） */
     tc_dequant_inverse_fn dinv; /* M10-1d：帧入口解析的融合内核 */
+    struct tc_rans_lut** rans_slot; /* Optional worker-private rANS2 table storage. */
+    tc_inverse_store_fn direct_store; /* Full-size 10/12-bit planes without edge padding. */
+    tc_reduced_store_fn reduced_store; /* Exact reduced planes without edge padding. */
     tc_decode_stage_stats* stats; /* M0 观测（NULL = 关闭） */
     /* M10-0.2：反量化/IDCT 计时按块序号 1/64 确定性抽样（slice 级归一） */
     uint64_t sampled_ns;
@@ -139,7 +142,7 @@ static inline int tc_color_store_exact_half(const tc_color_store_ctx* c)
 
 /* Exact-half geometry in its native 4×4 target layout.  Since vis_w/vis_h
  * are exactly twice dst_w/dst_h, the clipped edge extent remains even and the
- * target footprint is always a row-major prefix of a 4×4 block. */
+ * target footprint starts at the top left of the 4×4 block. */
 static inline uint32_t tc_color_store_half_shape(const tc_color_store_ctx* c,
                                                  uint32_t bx, uint32_t by,
                                                  uint32_t* tx0, uint32_t* ty0,
@@ -313,12 +316,10 @@ static inline void tc_color_store_scaled_i32(const tc_color_store_ctx* c,
 }
 
 static inline void tc_color_store_half_i32(const tc_color_store_ctx* c,
-                                           uint32_t bx, uint32_t by,
+                                           uint32_t tx0, uint32_t ty0,
+                                           uint32_t nx, uint32_t ny,
                                            const int32_t* values)
 {
-    uint32_t tx0 = 0u, ty0 = 0u, nx = 0u, ny = 0u;
-    const uint32_t n = tc_color_store_half_shape(c, bx, by, &tx0, &ty0, &nx, &ny);
-    if (n == 0u || values == NULL) { return; }
     for (uint32_t iy = 0u; iy < ny; ++iy) {
         uint16_t* row = c->dst + (size_t)(ty0 + iy) * c->stride + tx0;
         for (uint32_t ix = 0u; ix < nx; ++ix) {
@@ -330,9 +331,8 @@ static inline void tc_color_store_half_i32(const tc_color_store_ctx* c,
     }
 }
 
-/* 精确 1/3 档连续写回：phase 表已经把每个源块对应的目标区域压缩成
- * [tx0, tx0+nx) × [ty0, ty0+ny)，所以这里只做连续行写和一次钳位。 */
-static inline void tc_color_store_third_i32(const tc_color_store_ctx* c,
+/* Store a compact grid of target samples in consecutive rows. */
+static inline void tc_color_store_sample_rows_i32(const tc_color_store_ctx* c,
                                             uint32_t tx0, uint32_t ty0,
                                             uint32_t nx, uint32_t ny,
                                             const int32_t* values)
@@ -432,7 +432,7 @@ static inline void tc_color_store_scaled_from_xh(const tc_color_store_ctx* c,
                 values[iy * 4u + ix] = xh[(iy * 2u) * 8u + ix * 2u];
             }
         }
-        if (n != 0u) { tc_color_store_half_i32(c, bx, by, values); }
+        if (n != 0u) { tc_color_store_half_i32(c, tx0, ty0, nx, ny, values); }
         return;
     }
     if (tc_color_store_exact_third(c)) {
@@ -458,6 +458,7 @@ static inline void tc_color_store_pixels_xy(const tc_color_store_ctx* c, uint32_
     (void)idx;
     uint32_t px0 = bx * 8u;
     uint32_t py0 = by * 8u;
+    if (px0 >= c->vis_w || py0 >= c->vis_h) { return; }
     uint32_t cw = (c->vis_w - px0 < 8u) ? c->vis_w - px0 : 8u;
     uint32_t ch = (c->vis_h - py0 < 8u) ? c->vis_h - py0 : 8u;
     uint16_t* blk = c->dst + (size_t)py0 * c->stride + px0;
@@ -522,6 +523,15 @@ static inline void tc_color_store_pixels(const tc_color_store_ctx* c, uint32_t i
     tc_color_store_pixels_xy(c, idx, bx, by, xh);
 }
 
+static inline int32_t tc_color_store_dc_sample(const tc_color_store_ctx* c, int32_t dc)
+{
+    int64_t f0 = (int64_t)dc * (int64_t)c->qctx->Q[0];
+    const int64_t clamp = c->f_clamp > 0 ? c->f_clamp : tc_color_store_f_clamp(c->mid, c->max);
+    if (f0 > clamp) { f0 = clamp; }
+    else if (f0 < -clamp) { f0 = -clamp; }
+    return tc_store_round_shift32(13 * (f0 * (int64_t)c->w0) * 13);
+}
+
 /* 块重建直存（natural 序 q + 自然序非零行掩码）。
  * 语义与 M3~M10-1 的 color_block_sink 完全一致：
  *  - ac_rowmask==0（EOB 紧随 DC）→ 闭式常数填充；
@@ -534,29 +544,43 @@ static inline int32_t tc_color_store_block_xy(tc_color_store_ctx* c, uint32_t id
     uint64_t t0 = sample ? tc_profile_now_ns() : 0u;
 
     if (c->scaled != 0u) {
+        if (c->reduced_store != NULL) {
+            const uint32_t side = c->coefficient_limit == 10u ? 2u : 4u;
+            uint16_t* dst = c->dst + (size_t)(by * side) * c->stride + bx * side;
+            if (ac_rowmask == 0u) {
+                const int32_t v = tc_color_store_dc_sample(c, q[0]) + (int32_t)c->mid;
+                const uint16_t px = (uint16_t)(v < 0 ? 0 : (v > (int32_t)c->max ? (int32_t)c->max : v));
+                const uint16_t row[4] = {px, px, px, px};
+                if (side == 4u) {
+                    for (uint32_t y = 0; y < 4u; ++y) {
+                        memcpy(dst + y * c->stride, row, sizeof(row));
+                    }
+                } else {
+                    memcpy(dst, row, 2u * sizeof(*dst));
+                    memcpy(dst + c->stride, row, 2u * sizeof(*dst));
+                }
+            } else {
+                c->reduced_store(c->qctx, q, dst, c->stride, (int32_t)c->mid);
+            }
+            return TC_OK;
+        }
         uint32_t n = 0u;
         if (tc_color_store_exact_half(c)) {
             uint32_t tx0 = 0u, ty0 = 0u, nx = 0u, ny = 0u;
             n = tc_color_store_half_shape(c, bx, by, &tx0, &ty0, &nx, &ny);
+            /* The inverse writes rows with four slots even at a cropped right edge. */
+            const uint32_t sample_count = n != 0u ? (ny - 1u) * 4u + nx : 0u;
             int32_t values[16];
             if (ac_rowmask == 0u) {
-                int64_t f0 = (int64_t)q[0] * (int64_t)c->qctx->Q[0];
-                {
-                    const int64_t fclamp = c->f_clamp > 0
-                        ? c->f_clamp : tc_color_store_f_clamp(c->mid, c->max);
-                    if (f0 > fclamp) { f0 = fclamp; }
-                    if (f0 < -fclamp) { f0 = -fclamp; }
-                }
-                int64_t acc = (int64_t)13 * (f0 * (int64_t)c->w0) * (int64_t)13;
-                const int32_t v0 = tc_store_round_shift32(acc);
-                for (uint32_t i = 0u; i < n; ++i) { values[i] = v0; }
+                const int32_t v0 = tc_color_store_dc_sample(c, q[0]);
+                for (uint32_t i = 0u; i < sample_count; ++i) { values[i] = v0; }
             } else {
                 const uint8_t limit = c->coefficient_limit == 0u ? 63u : c->coefficient_limit;
-                tc_dequant_inverse_samples_half_limited(c->qctx, q, n, limit, values);
-                if (c->stats != NULL) { c->stats->idct_samples += n; }
+                tc_dequant_inverse_samples_half_limited(c->qctx, q, sample_count, limit, values);
+                if (c->stats != NULL) { c->stats->idct_samples += sample_count; }
             }
             const uint64_t t_store = sample ? tc_profile_now_ns() : 0u;
-            tc_color_store_half_i32(c, bx, by, values);
+            if (n != 0u) { tc_color_store_half_i32(c, tx0, ty0, nx, ny, values); }
             tc_color_store_profile_store_done(c, sample, t_store, 1u);
         } else if (tc_color_store_exact_third(c)) {
             uint8_t xs[9], ys[9];
@@ -565,15 +589,7 @@ static inline int32_t tc_color_store_block_xy(tc_color_store_ctx* c, uint32_t id
                                             &tx0, &ty0, &nx, &ny);
             int32_t values[9];
             if (ac_rowmask == 0u) {
-                int64_t f0 = (int64_t)q[0] * (int64_t)c->qctx->Q[0];
-                {
-                    const int64_t fclamp = c->f_clamp > 0
-                        ? c->f_clamp : tc_color_store_f_clamp(c->mid, c->max);
-                    if (f0 > fclamp) { f0 = fclamp; }
-                    if (f0 < -fclamp) { f0 = -fclamp; }
-                }
-                int64_t acc = (int64_t)13 * (f0 * (int64_t)c->w0) * (int64_t)13;
-                const int32_t v0 = tc_store_round_shift32(acc);
+                const int32_t v0 = tc_color_store_dc_sample(c, q[0]);
                 for (uint32_t i = 0u; i < n; ++i) { values[i] = v0; }
             } else {
                 const uint8_t limit = c->coefficient_limit == 0u ? 63u : c->coefficient_limit;
@@ -582,23 +598,51 @@ static inline int32_t tc_color_store_block_xy(tc_color_store_ctx* c, uint32_t id
                 if (c->stats != NULL) { c->stats->idct_samples += n; }
             }
             const uint64_t t_store = sample ? tc_profile_now_ns() : 0u;
-            tc_color_store_third_i32(c, tx0, ty0, nx, ny, values);
+            tc_color_store_sample_rows_i32(c, tx0, ty0, nx, ny, values);
             tc_color_store_profile_store_done(c, sample, t_store, 1u);
+        } else if ((c->coefficient_limit == 0u || c->coefficient_limit == 63u)
+                   && (uint64_t)c->dst_w * 16u == (uint64_t)c->vis_w * 5u
+                   && (uint64_t)c->dst_h * 16u == (uint64_t)c->vis_h * 5u) {
+            /* Exact 5/16 covers five destination samples per 16 source
+             * samples. The two 8×8 block phases select {0,3,6} or {1,4}. */
+            if (bx < c->vis_w / 8u && by < c->vis_h / 8u) {
+                const uint32_t px = bx & 1u, py = by & 1u;
+                const uint32_t nx = 3u - px, ny = 3u - py;
+                const uint32_t tx0 = (bx / 2u) * 5u + px * 3u;
+                const uint32_t ty0 = (by / 2u) * 5u + py * 3u;
+                n = nx * ny;
+                int32_t values[12];
+                if (ac_rowmask == 0u) {
+                    const int32_t v0 = tc_color_store_dc_sample(c, q[0]);
+                    for (uint32_t i = 0u; i < n; ++i) { values[i] = v0; }
+                } else {
+                    const tc_dequant_inverse_5_16_fn inverse =
+                        tc_simd_resolve_dequant_inverse_5_16(c->dinv);
+                    if (inverse != NULL) {
+                        inverse(c->qctx, q, 2u * py + px, values);
+                    } else {
+                        uint8_t xs[9], ys[9];
+                        for (uint32_t y = 0u; y < ny; ++y) {
+                            for (uint32_t x = 0u; x < nx; ++x) {
+                                xs[y * nx + x] = (uint8_t)(3u * x + px);
+                                ys[y * nx + x] = (uint8_t)(3u * y + py);
+                            }
+                        }
+                        tc_dequant_inverse_samples_limited(c->qctx, q, xs, ys, n, 63u, values);
+                    }
+                    if (c->stats != NULL) { c->stats->idct_samples += n; }
+                }
+                const uint64_t t_store = sample ? tc_profile_now_ns() : 0u;
+                tc_color_store_sample_rows_i32(c, tx0, ty0, nx, ny, values);
+                tc_color_store_profile_store_done(c, sample, t_store, 1u);
+            }
         } else {
             uint8_t xs[64], ys[64];
             uint32_t txs[64], tys[64];
             n = tc_color_store_scaled_samples(c, bx, by, xs, ys, txs, tys);
             const uint64_t t_store = sample ? tc_profile_now_ns() : 0u;
             if (ac_rowmask == 0u) {
-                int64_t f0 = (int64_t)q[0] * (int64_t)c->qctx->Q[0];
-                {
-                    const int64_t fclamp = c->f_clamp > 0
-                        ? c->f_clamp : tc_color_store_f_clamp(c->mid, c->max);
-                    if (f0 > fclamp) { f0 = fclamp; }
-                    if (f0 < -fclamp) { f0 = -fclamp; }
-                }
-                int64_t acc = (int64_t)13 * (f0 * (int64_t)c->w0) * (int64_t)13;
-                const int32_t v0 = tc_store_round_shift32(acc);
+                const int32_t v0 = tc_color_store_dc_sample(c, q[0]);
                 int32_t values[64];
                 for (uint32_t i = 0u; i < n; ++i) { values[i] = v0; }
                 tc_color_store_scaled_i32(c, xs, ys, txs, tys, values, n);
@@ -649,16 +693,24 @@ static inline int32_t tc_color_store_block_xy(tc_color_store_ctx* c, uint32_t id
         uint16_t fill = (uint16_t)v0;
         uint32_t px0 = bx * 8u;
         uint32_t py0 = by * 8u;
+        if (px0 >= c->vis_w || py0 >= c->vis_h) { return TC_OK; }
         uint32_t cw = (c->vis_w - px0 < 8u) ? c->vis_w - px0 : 8u;
         uint32_t ch = (c->vis_h - py0 < 8u) ? c->vis_h - py0 : 8u;
         uint16_t* blk = c->dst + (size_t)py0 * c->stride + px0;
-#if defined(TOPOS_SINK_NEON)
+#if defined(TOPOS_SINK_SSE2) || defined(TOPOS_SINK_NEON)
         if (cw == 8u) {
-            const uint16x8_t vfill = vdupq_n_u16(fill);
             const uint64_t t_store = sample ? tc_profile_now_ns() : 0u;
+#if defined(TOPOS_SINK_SSE2)
+            const __m128i vfill = _mm_set1_epi16((int16_t)fill);
+            for (uint32_t y = 0u; y < ch; ++y) {
+                _mm_storeu_si128((__m128i*)(blk + (size_t)y * c->stride), vfill);
+            }
+#else
+            const uint16x8_t vfill = vdupq_n_u16(fill);
             for (uint32_t y = 0u; y < ch; ++y) {
                 vst1q_u16(blk + (size_t)y * c->stride, vfill);
             }
+#endif
             tc_color_store_profile_store_done(c, sample, t_store, 1u);
             if (c->stats != NULL) {
                 if (sample) {
@@ -688,6 +740,11 @@ static inline int32_t tc_color_store_block_xy(tc_color_store_ctx* c, uint32_t id
         return TC_OK;
     }
 
+    if (c->direct_store != NULL) {
+        uint16_t* dst = c->dst + (size_t)by * 8u * c->stride + bx * 8u;
+        c->direct_store(c->qctx, q, ac_rowmask, dst, c->stride);
+        return TC_OK;
+    }
     int32_t xh[64];
     c->dinv(c->qctx, q, xh, ac_rowmask);
     const uint64_t t_store = sample ? tc_profile_now_ns() : 0u;

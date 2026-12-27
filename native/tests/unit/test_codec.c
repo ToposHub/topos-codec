@@ -12,6 +12,10 @@
 #include "simd/dispatch.h"
 #include "topos_codec.h"
 
+#include "bitstream/frame_header.h"
+#include "codec/deblock.h"
+#include "transform/quant.h"
+
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -288,6 +292,107 @@ static void test_half_store_golden(void)
             MT_CHECK_EQ_U64(storage[ty * STRIDE + tx], 0xA55Au);
         }
     }
+
+    /* The direct reduced decoder must also write the rightmost sample of
+     * each row when the 4×4 output block is clipped to one column. */
+    tc_quant_ctx qctx;
+    tc_quant_ctx_init(&qctx, tc_qmatrix_by_id(1)->luma, 27u);
+    c.qctx = &qctx;
+    c.coefficient_limit = 24u;
+    c.w0 = tc_transform_weights()[0];
+    c.mid = 512u;
+    c.max = 1023u;
+    int32_t q[64] = {7};
+    for (uint32_t ac = 0u; ac <= 1u; ++ac) {
+        if (ac != 0u) {
+            q[1] = -11;
+            q[8] = 9;
+        }
+        int32_t coeff[64], reference[64];
+        tc_dequant_block_ctx(&qctx, q, coeff);
+        tc_transform_inverse_8x8_scalar(coeff, reference);
+        for (uint32_t by = 0u; by < 2u; ++by) {
+            for (uint32_t bx = 0u; bx < 3u; ++bx) {
+                MT_CHECK_EQ_I64(tc_color_store_block_xy(&c, by * 3u + bx, bx, by,
+                                                        q, ac != 0u ? 3u : 0u), TC_OK);
+            }
+        }
+        for (uint32_t ty = 0u; ty < DST_H; ++ty) {
+            for (uint32_t tx = 0u; tx < DST_W; ++tx) {
+                const int32_t expected = reference[(ty % 4u) * 16u + (tx % 4u) * 2u] + 512;
+                MT_CHECK_EQ_I64(storage[ty * STRIDE + tx], expected);
+            }
+            for (uint32_t tx = DST_W; tx < STRIDE; ++tx) {
+                MT_CHECK_EQ_U64(storage[ty * STRIDE + tx], 0xA55Au);
+            }
+        }
+    }
+}
+
+/* Compare all four 5/16 phases against the original floor(16*t/5) mapping.
+ * Include a padded block row and column and verify the target stride guards. */
+static void test_five_sixteenths_store_golden(void)
+{
+    enum { SRC = 32, DST = 10, BLOCKS = 4, STRIDE = 14, ROWS = 14 };
+    const int modes[] = { TC_SIMD_SCALAR, TC_SIMD_AUTO };
+    tc_quant_ctx qctx;
+    tc_quant_ctx_init(&qctx, tc_qmatrix_by_id(1)->luma, 27u);
+    uint16_t storage[ROWS * STRIDE];
+    tc_color_store_ctx c = {0};
+    c.dst = storage;
+    c.stride = STRIDE;
+    c.vis_w = c.vis_h = SRC;
+    c.dst_w = c.dst_h = DST;
+    c.scaled = 1u;
+    c.coefficient_limit = 63u;
+    c.qctx = &qctx;
+    c.w0 = tc_transform_weights()[0];
+    c.mid = 512u;
+    c.max = 1023u;
+
+    for (size_t mode = 0u; mode < sizeof(modes) / sizeof(modes[0]); ++mode) {
+        tc_dev_set_simd_mode(modes[mode]);
+        c.dinv = tc_simd_resolve_dequant_inverse(0u);
+        for (uint32_t pattern = 0u; pattern < 3u; ++pattern) {
+            for (uint32_t i = 0u; i < ROWS * STRIDE; ++i) { storage[i] = 0xA55Au; }
+            int32_t reference[BLOCKS][BLOCKS][64];
+            for (uint32_t by = 0u; by <= BLOCKS; ++by) {
+                for (uint32_t bx = 0u; bx <= BLOCKS; ++bx) {
+                    int32_t q[64] = { (int32_t)(by * 11u + bx * 7u) - 28 };
+                    if (pattern == 1u) {
+                        q[1] = (int32_t)bx + 9;
+                        q[8] = -13;
+                        q[63] = (int32_t)by - 3;
+                    } else if (pattern == 2u) {
+                        for (uint32_t i = 1u; i < 64u; ++i) {
+                            q[i] = (int32_t)((19u * i + 23u * bx + 29u * by) % 109u) - 54;
+                        }
+                        q[18] = (bx & 1u) != 0u ? INT32_MAX : INT32_MIN;
+                    }
+                    MT_CHECK_EQ_I64(tc_color_store_block_xy(&c, by * (BLOCKS + 1u) + bx,
+                                                            bx, by, q, pattern == 0u ? 0u : 255u), TC_OK);
+                    if (bx < BLOCKS && by < BLOCKS) {
+                        int32_t coeff[64];
+                        tc_dequant_block_ctx(&qctx, q, coeff);
+                        tc_transform_inverse_8x8_scalar(coeff, reference[by][bx]);
+                    }
+                }
+            }
+            for (uint32_t ty = 0u; ty < ROWS; ++ty) {
+                for (uint32_t tx = 0u; tx < STRIDE; ++tx) {
+                    int32_t expected = 0xA55A;
+                    if (tx < DST && ty < DST) {
+                        const uint32_t x = tx * 16u / 5u, y = ty * 16u / 5u;
+                        expected = reference[y / 8u][x / 8u][(y % 8u) * 8u + x % 8u] + 512;
+                        if (expected < 0) { expected = 0; }
+                        else if (expected > 1023) { expected = 1023; }
+                    }
+                    MT_CHECK_EQ_I64(storage[ty * STRIDE + tx], expected);
+                }
+            }
+        }
+    }
+    tc_dev_set_simd_mode(TC_SIMD_AUTO);
 }
 
 static const packet_synth_cfg* reduced_matrix_cfgs(size_t* count)
@@ -313,6 +418,7 @@ int main(void)
 {
     test_third_store_golden();
     test_half_store_golden();
+    test_five_sixteenths_store_golden();
 
     /* ---------- 配置校验错误路径 ---------- */
     {
@@ -2695,12 +2801,284 @@ int main(void)
         MT_CHECK_EQ_U64(plan.coefficient_limit, 16u);
 
         /* 半尺寸优化（2026-09-20）：bit0 = TC_DECODE_FLAG_DROP_ALPHA（省略
-         * alpha 解码）已合法化——未定义位（bit1）才须拒绝 */
+         * alpha 解码）已合法化；预览提速开关（2026-09-22）：bit1 =
+         * TC_DECODE_FLAG_NO_DEBLOCK 一并合法化——未定义位（bit2）才须拒绝 */
         request.flags = 2u;
+        MT_CHECK_EQ_I64(tc_decode_request_validate(&request), TC_OK);
+        MT_CHECK_EQ_I64(tc_decode_request_resolve(&fh, &request, &plan), TC_OK);
+        MT_CHECK_EQ_U64(plan.no_deblock, 1u);
+        request.flags = 4u;
         MT_CHECK_EQ_I64(tc_decode_request_validate(&request), TC_ERR_INVALID_ARGUMENT);
         request.flags = 0u;
+        MT_CHECK_EQ_I64(tc_decode_request_resolve(&fh, &request, &plan), TC_OK);
+        MT_CHECK_EQ_U64(plan.no_deblock, 0u);
         request.reserved[2] = 1u;
         MT_CHECK_EQ_I64(tc_decode_request_validate(&request), TC_ERR_INVALID_ARGUMENT);
+    }
+
+    /* ---------- NO_DEBLOCK 请求标志（P6 后续，2026-09-22）----------
+     * 两条断言：
+     *  1) 硬不变式（与内容/qp 无关）：置 NO_DEBLOCK 的解码输出，逐位等于
+     *     "未滤波输出 + 手工施加内核滤波 tc_deblock_plane"——证明该标志跳过的
+     *     正是解码器本来要施加的那一层（同一平面集、同一强度 qp/表、全尺寸
+     *     unit=8）。位流不带输出特性位（bit2）时则必须逐位相同（标志不越界）。
+     *  2) 生效性：门控是内容相关的，任何单一 (qp, 台阶幅度) 都可能被门控全拒，
+     *     故扫一组组合，要求**至少一组确实落了像素**——否则本用例会恒等通过。
+     * 真实码流上的落像素比例属端到端实测口径（tools/compare_topos_deblock.py
+     * 与画质文档 §3.4/§3.5）。 */
+    {
+        enum { NDW = 64u, NDH = 48u };
+        static uint16_t nd_y[NDW * NDH];
+        static uint16_t nd_c[(NDW / 2u) * NDH];
+        const uint16_t* nd_pl[4] = { nd_y, nd_c, nd_c, NULL };
+        for (size_t i = 0u; i < (size_t)(NDW / 2u) * NDH; ++i) { nd_c[i] = 512u; }
+
+        topos_decode_request nd_req;
+        memset(&nd_req, 0, sizeof(nd_req));
+        nd_req.struct_size = (uint32_t)sizeof(nd_req);
+        nd_req.abi_version = (uint32_t)TOPOS_CODEC_ABI_VERSION;
+        nd_req.mode = TC_DECODE_MODE_FULL;
+        nd_req.scale = TC_DECODE_SCALE_FULL;
+        nd_req.quality = TC_DECODE_QUALITY_BALANCED;
+        nd_req.memory_type = TC_DECODE_MEMORY_CPU;
+
+        static const uint32_t nd_qps[4] = { 30u, 45u, 60u, 82u };
+        static const uint32_t nd_amps[4] = { 2u, 4u, 8u, 16u };
+        uint32_t nd_moved_any = 0u;
+        uint32_t nd_combos = 0u;
+        for (uint32_t qi = 0u; qi < 4u; ++qi) {
+            for (uint32_t ai = 0u; ai < 4u; ++ai) {
+                const uint32_t qp = nd_qps[qi];
+                const uint32_t amp = nd_amps[ai];
+                /* 每 8×8 块交替 ±amp/2：块内平坦、块界留台阶（重建域幅度受
+                 * 量化与门控双重影响，故扫组合而非钉单一值） */
+                for (uint32_t y = 0u; y < NDH; ++y) {
+                    for (uint32_t x = 0u; x < NDW; ++x) {
+                        nd_y[(size_t)y * NDW + x] = (uint16_t)(
+                            500u + ((x / 8u + y / 8u) & 1u) * amp);
+                    }
+                }
+                topos_frame_input nd_in;
+                fill_input(&nd_in, nd_pl);
+                nd_in.strides[0] = NDW;
+                nd_in.strides[1] = NDW / 2u;
+                nd_in.strides[2] = NDW / 2u;
+
+                for (uint32_t feats = 0u; feats <= 1u; ++feats) {
+                    topos_frame_config c;
+                    base_cfg(&c, NDW, NDH);
+                    c.profile = 3u;           /* 产品 4:2:2 10-bit 域 */
+                    c.pixel_format = 0u;
+                    c.bit_depth = 10u;
+                    c.qmatrix_id = 0u;
+                    c.reserved[0] = 8u;       /* V7-R2 rans2 产品熵 */
+                    c.reserved[1] = 1u;       /* AQ */
+                    c.reserved[5] = feats;    /* bit0 = DEBLOCK */
+                    c.qp_base = (uint8_t)qp;
+                    uint8_t* pkt = NULL;
+                    size_t size = 0u;
+                    MT_CHECK_EQ_I64(encode_to_buf(&c, &nd_in, &pkt, &size, NULL), TC_OK);
+                    topos_frame_header chk;
+                    MT_CHECK_EQ_I64(tc_frame_header_decode(pkt, size, &chk), TC_OK);
+                    /* 位流侧：特性位必须与请求的开关一致（否则用例测错了域） */
+                    MT_CHECK_EQ_U64((chk.flags & 0x0004u) != 0u ? 1u : 0u, feats);
+
+                    uint16_t* pa[TC_FRAME_MAX_PLANES] = { NULL, NULL, NULL, NULL };
+                    uint16_t* pb[TC_FRAME_MAX_PLANES] = { NULL, NULL, NULL, NULL };
+                    topos_frame_output out_a, out_b;
+                    /* 两次解码：仅请求标志不同，几何/分配口径一致（紧排） */
+                    for (int pass = 0; pass < 2; ++pass) {
+                        nd_req.flags = pass == 0 ? 0u : TC_DECODE_FLAG_NO_DEBLOCK;
+                        uint16_t** dst = pass == 0 ? pa : pb;
+                        topos_frame_output* oi = pass == 0 ? &out_a : &out_b;
+                        MT_CHECK_EQ_I64(tc_frame_decode_request(
+                                            pkt, size, &nd_req, NULL, NULL, oi), TC_OK);
+                        for (uint32_t p = 0u; p < oi->plane_count; ++p) {
+                            uint32_t pw = 0u, ph = 0u;
+                            MT_CHECK_EQ_I64(tc_frame_plane_geometry(oi, p, &pw, &ph),
+                                            TC_OK);
+                            dst[p] = (uint16_t*)calloc((size_t)pw * ph,
+                                                       sizeof(uint16_t));
+                            MT_CHECK(dst[p] != NULL);
+                        }
+                        MT_CHECK_EQ_I64(tc_frame_decode_request(
+                                            pkt, size, &nd_req, dst, NULL, oi), TC_OK);
+                    }
+                    MT_CHECK_EQ_U64(out_a.plane_count, out_b.plane_count);
+                    const uint32_t nplanes =
+                        out_a.plane_count < 3u ? out_a.plane_count : 3u;
+                    uint32_t moved = 0u;
+                    for (uint32_t p = 0u; p < out_a.plane_count; ++p) {
+                        uint32_t pw = 0u, ph = 0u;
+                        MT_CHECK_EQ_I64(tc_frame_plane_geometry(&out_a, p, &pw, &ph),
+                                        TC_OK);
+                        const size_t bytes = (size_t)pw * ph * sizeof(uint16_t);
+                        if (p < nplanes && feats != 0u) {
+                            for (size_t i = 0u; i < (size_t)pw * ph; ++i) {
+                                if (pa[p][i] != pb[p][i]) { moved = 1u; }
+                            }
+                            /* 不变式：手工补同一层滤波 ⇒ 必须与解码器输出逐位相同 */
+                            tc_deblock_plane(pb[p], (int32_t)pw, pw, ph, c.qp_base,
+                                             TC_QPTBL_CLASSIC, c.bit_depth);
+                        }
+                        MT_CHECK(memcmp(pa[p], pb[p], bytes) == 0);
+                    }
+                    if (feats != 0u) {
+                        nd_moved_any |= moved;
+                        nd_combos++;
+                    }
+                    for (uint32_t p = 0u; p < TC_FRAME_MAX_PLANES; ++p) {
+                        free(pa[p]);
+                        free(pb[p]);
+                    }
+                    free(pkt);
+                }
+            }
+        }
+        MT_CHECK_EQ_U64(nd_combos, 16u);
+        /* 至少一组组合确实落了像素——标志不是"纸面合法但无效果" */
+        MT_CHECK_EQ_U64(nd_moved_any, 1u);
+    }
+
+    /* Batch filtering shares one dispatch and retains the exact per-frame
+     * filter strength and the output of a concealed slice. */
+    {
+        enum { DBW = 384u, DBH = 184u, DBF = 2u };
+        static uint16_t y[DBW * DBH], c422[(DBW / 2u) * DBH];
+        const uint16_t* input_planes[4] = {y, c422, c422, NULL};
+        topos_frame_input input;
+        fill_input(&input, input_planes);
+        input.strides[0] = DBW;
+        input.strides[1] = input.strides[2] = DBW / 2u;
+        const topos_decode_request unfiltered = {
+            .struct_size = sizeof(topos_decode_request),
+            .abi_version = TOPOS_CODEC_ABI_VERSION,
+            .mode = TC_DECODE_MODE_FULL,
+            .scale = TC_DECODE_SCALE_FULL,
+            .quality = TC_DECODE_QUALITY_BALANCED,
+            .memory_type = TC_DECODE_MEMORY_CPU,
+            .flags = TC_DECODE_FLAG_NO_DEBLOCK,
+        };
+
+        uint8_t* compressed[DBF] = {NULL, NULL};
+        topos_batch_packet packets[DBF];
+        topos_frame_output refs[DBF], infos[DBF] = {0};
+        uint16_t* reference[DBF][TC_FRAME_MAX_PLANES] = {{NULL}, {NULL}};
+        uint16_t* outputs[DBF * TC_FRAME_MAX_PLANES] = {NULL};
+        size_t bytes[DBF][3] = {{0u}, {0u}};
+        tc_dev_set_thread_count(4);
+        for (uint32_t f = 0u; f < DBF; ++f) {
+            for (uint32_t row = 0u; row < DBH; ++row) {
+                for (uint32_t x = 0u; x < DBW; ++x) {
+                    y[(size_t)row * DBW + x] = (uint16_t)(
+                        500u + ((x / 8u + row / 8u + f) & 1u) * (8u + 4u * f));
+                    if (x < DBW / 2u) {
+                        c422[(size_t)row * (DBW / 2u) + x] = y[(size_t)row * DBW + x];
+                    }
+                }
+            }
+            topos_frame_config cfg;
+            base_cfg(&cfg, DBW, DBH);
+            cfg.profile = 3u;
+            cfg.pixel_format = 0u;
+            cfg.bit_depth = 10u;
+            cfg.qmatrix_id = 0u;
+            cfg.reserved[0] = 8u;
+            cfg.reserved[1] = 1u;
+            cfg.reserved[5] = 1u;
+            cfg.qp_base = (uint8_t)(82u + 4u * f);
+            cfg.slice_rows = (uint8_t)(1u + f);
+            size_t size = 0u;
+            MT_CHECK_EQ_I64(encode_to_buf(&cfg, &input, &compressed[f], &size, NULL), TC_OK);
+            packets[f] = (topos_batch_packet){compressed[f], size};
+            if (compressed[f] == NULL) { continue; }
+            topos_frame_header header;
+            MT_CHECK_EQ_I64(tc_frame_header_decode(compressed[f], size, &header), TC_OK);
+            MT_CHECK((header.flags & 0x0004u) != 0u);
+            if (f == 1u) { compressed[f][TC_FRAME_HEADER_SIZE + TC_SLICE_HEADER_SIZE] ^= 0x40u; }
+            MT_CHECK_EQ_I64(decode_to_planes(compressed[f], size, &refs[f], reference[f]),
+                            f == 0u ? TC_OK : TC_WARN_CONCEALED);
+            for (uint32_t p = 0u; p < 3u; ++p) {
+                const uint32_t pw = p == 0u ? DBW : DBW / 2u;
+                bytes[f][p] = (size_t)pw * DBH * sizeof(uint16_t);
+                outputs[f * TC_FRAME_MAX_PLANES + p] = (uint16_t*)malloc(bytes[f][p]);
+                MT_CHECK(outputs[f * TC_FRAME_MAX_PLANES + p] != NULL);
+            }
+            /* The serial and batch decoders share the slice code. Compare
+             * both with an independent, whole-plane deblock as well. */
+            uint16_t** oracle = outputs + f * TC_FRAME_MAX_PLANES;
+            topos_frame_output unfiltered_info;
+            MT_CHECK_EQ_I64(tc_frame_decode_request(compressed[f], size, &unfiltered,
+                                oracle, NULL, &unfiltered_info), f == 0u ? TC_OK : TC_WARN_CONCEALED);
+            uint32_t changed_at_boundary = 0u;
+            for (uint32_t p = 0u; p < 3u; ++p) {
+                const uint32_t pw = p == 0u ? DBW : DBW / 2u;
+                for (uint32_t row = 8u * cfg.slice_rows; row < DBH; row += 8u * cfg.slice_rows) {
+                    /* Inside the block horizontally, so only a slice boundary
+                     * filter can change these samples. */
+                    for (uint32_t x = 4u; x < pw; x += 8u) {
+                        const size_t at = (size_t)row * pw + x;
+                        if (oracle[p][at] != reference[f][p][at]) { ++changed_at_boundary; }
+                    }
+                }
+                tc_deblock_plane(oracle[p], (int32_t)pw, pw, DBH, cfg.qp_base,
+                                 TC_QPTBL_CLASSIC, cfg.bit_depth);
+                MT_CHECK(memcmp(oracle[p], reference[f][p], bytes[f][p]) == 0);
+                memset(oracle[p], 0xff, bytes[f][p]);
+            }
+            MT_CHECK(changed_at_boundary != 0u);
+        }
+
+        tc_dev_tpool_stats_reset();
+        const int32_t batch_rc = tc_frame_decode_batch(packets, DBF, outputs, NULL, infos);
+        MT_CHECK_EQ_I64(batch_rc, TC_WARN_CONCEALED);
+        tc_tpool_stats stats;
+        tc_dev_tpool_stats_get(&stats);
+        MT_CHECK_EQ_U64(stats.pool_batches, 1u); /* all edges complete inside the decode dispatch */
+        for (uint32_t f = 0u; f < DBF; ++f) {
+            MT_CHECK_EQ_U64(infos[f].concealed_slices, f);
+            for (uint32_t p = 0u; p < 3u; ++p) {
+                uint16_t* output = outputs[f * TC_FRAME_MAX_PLANES + p];
+                if (batch_rc == TC_WARN_CONCEALED && output != NULL && reference[f][p] != NULL) {
+                    MT_CHECK(memcmp(output, reference[f][p], bytes[f][p]) == 0);
+                }
+            }
+            /* Exact half-size reconstruction and filtering must agree with
+             * a separate scalar reconstruction followed by a whole-plane
+             * four-sample grid filter, even beside the damaged stripe. */
+            const int32_t old_mode = tc_dev_simd_mode();
+            const int32_t expected = f == 0u ? TC_OK : TC_WARN_CONCEALED;
+            uint16_t** actual = outputs + f * TC_FRAME_MAX_PLANES;
+            for (unsigned reduced = 0u; reduced <= 1u; ++reduced) {
+                topos_decode_request request = unfiltered;
+                request.mode = reduced ? TC_DECODE_MODE_REDUCED : TC_DECODE_MODE_SCALED;
+                request.scale = reduced ? TC_DECODE_SCALE_HALF : TC_DECODE_SCALE_FULL;
+                request.target_width = reduced ? 0u : DBW / 2u;
+                request.target_height = reduced ? 0u : DBH / 2u;
+                tc_dev_set_simd_mode(TC_SIMD_SCALAR);
+                MT_CHECK_EQ_I64(tc_frame_decode_request(compressed[f], packets[f].size,
+                    &request, reference[f], NULL, &refs[f]), expected);
+                for (uint32_t p = 0u; p < 3u; ++p) {
+                    const int32_t pw = p == 0u ? DBW / 2 : DBW / 4;
+                    tc_deblock_plane_scaled(reference[f][p], pw, (uint32_t)pw, DBH / 2u,
+                                             82u + 4u * f, TC_QPTBL_CLASSIC, 10u, 4u);
+                    memset(actual[p], 0xff, bytes[f][p]);
+                }
+                tc_dev_set_simd_mode(old_mode);
+                request.flags = 0u;
+                MT_CHECK_EQ_I64(tc_frame_decode_request(compressed[f], packets[f].size,
+                    &request, actual, NULL, &infos[f]), expected);
+                MT_CHECK_EQ_U64(infos[f].concealed_slices, f);
+                for (uint32_t p = 0u; p < 3u; ++p) {
+                    MT_CHECK(memcmp(actual[p], reference[f][p], bytes[f][p] / 4u) == 0);
+                    MT_CHECK_EQ_U64(actual[p][bytes[f][p] / 8u], UINT16_MAX);
+                }
+            }
+            for (uint32_t p = 0u; p < 3u; ++p) { free(actual[p]); }
+            free_planes(reference[f]);
+            free(compressed[f]);
+        }
+        tc_dev_set_thread_count(0);
     }
 
     /* RD0-03：profile 诊断契约（仅在 TOPOS_CODEC_PROFILE=1 的 sanitizer/诊断

@@ -2188,6 +2188,18 @@ int32_t tc_v7b_frame_decode(const uint8_t* packet, size_t packet_size,
                             topos_frame_output* out_info,
                             tc_v7b_decode_stats* stats)
 {
+    return tc_v7b_frame_decode_ex(packet, packet_size, max_dim, mode, 0u,
+                                  planes_out, strides, out_info, stats);
+}
+
+int32_t tc_v7b_frame_decode_ex(const uint8_t* packet, size_t packet_size,
+                            uint32_t max_dim, tc_v7b_decode_mode mode,
+                            uint32_t flags,
+                            uint16_t* const planes_out[TC_FRAME_MAX_PLANES],
+                            const size_t strides[TC_FRAME_MAX_PLANES],
+                            topos_frame_output* out_info,
+                            tc_v7b_decode_stats* stats)
+{
     if (packet == NULL || out_info == NULL || max_dim == 0u ||
         max_dim > TC_PLANE_MAX_DIM || mode > TC_V7B_DECODE_FULL) {
         tc_set_error(TC_ERR_INVALID_ARGUMENT, "v7b decode arguments");
@@ -2302,7 +2314,8 @@ int32_t tc_v7b_frame_decode(const uint8_t* packet, size_t packet_size,
      * alpha 平面（plane 3）不过滤；强度 qp = 帧级 qp_base（产品流
      * 全帧单一 qp）；QPT2 流滤波强度随细化表同源。 */
     if (rc == TC_OK && mode == TC_V7B_DECODE_FULL
-            && (outer_fh.flags & 0x0004u) != 0u) {
+            && (outer_fh.flags & 0x0004u) != 0u
+            && (flags & TC_DECODE_FLAG_NO_DEBLOCK) == 0u) {
         const uint32_t qtbl = tc_qtbl_of_flags(outer_fh.flags);
         for (uint32_t p = 0; p < outer_fh.plane_count && p < 3u; ++p) {
             const size_t dstride = strides != NULL && strides[p] != 0u

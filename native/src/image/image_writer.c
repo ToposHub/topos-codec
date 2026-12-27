@@ -195,6 +195,10 @@ int32_t tc_image_write(const topos_image_write_params* params, const topos_io* s
     topos_frame_header fh;
     rc = tci_parse_inner_header(params->pixl_data, params->pixl_size, &fh);
     if (rc != TC_OK) { return rc; }
+    if (fh.frame_packet_size != params->pixl_size) {
+        tc_set_error(TC_IMG_ERR_CHUNK_CONFLICT, "PIXL packet size mismatch");
+        return TC_IMG_ERR_CHUNK_CONFLICT;
+    }
     rc = tci_idsc_crosscheck(idsc, &fh, (const uint8_t*)params->pixl_data);
     if (rc != TC_OK) { return rc; }
 

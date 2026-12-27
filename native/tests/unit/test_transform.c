@@ -1,5 +1,7 @@
 /* 变换：表自验（C 侧重验正交性/W 推导）+ 已知值 + 全链路 roundtrip + 界探测 */
 #include "simd/dispatch.h"
+#include "common/cpudetect.h"
+#include "topos_codec.h"
 #include "entropy/scan.h"
 #include "transform/transform.h"
 #include "transform/quant.h"
@@ -11,8 +13,210 @@
 
 #define FWD_MAX (2 * 2047 * 13 * 8 * 13 * 8) /* 22,140,352 — spec §7.6 */
 
+static void check_inverse_store(tc_inverse_store_fn store, const tc_quant_ctx* ctx,
+                                  const int32_t q[64], uint32_t mask, uint8_t depth)
+{
+    enum { STRIDE = 13 };
+    const int32_t mid = 1 << (depth - 1u);
+    const int32_t max = 2 * mid - 1;
+    int32_t dequant[64], reference[64];
+    uint16_t pixels[8 * STRIDE], expected[8 * STRIDE];
+    tc_dequant_block_ctx(ctx, q, dequant);
+    tc_transform_inverse_8x8_scalar(dequant, reference);
+    memset(pixels, 0xff, sizeof(pixels));
+    memset(expected, 0xff, sizeof(expected));
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            const int32_t v = reference[y * 8 + x] + mid;
+            expected[y * STRIDE + x + 1] = (uint16_t)(v < 0 ? 0 : v > max ? max : v);
+        }
+    }
+    store(ctx, q, mask, pixels + 1, STRIDE);
+    for (int i = 0; i < 8 * STRIDE; ++i) {
+        if (pixels[i] == expected[i]) { continue; }
+        fprintf(stderr, "store%u step=%u dc=%d mask=0x%x row=%d slot=%d\n",
+                (unsigned)depth, (unsigned)ctx->Q[0], (int)q[0], (unsigned)mask, i / STRIDE, i % STRIDE);
+        MT_CHECK_EQ_U64(pixels[i], expected[i]);
+        break;
+    }
+}
+
+static void test_inverse_store(uint8_t depth)
+{
+    tc_quant_ctx ctx;
+    tc_quant_ctx_init_bd(&ctx, tc_qmatrix_by_id(1u)->luma, 39u, depth);
+    tc_dev_set_simd_mode(TC_SIMD_SCALAR);
+    MT_CHECK(tc_simd_resolve_inverse_store(tc_simd_resolve_dequant_inverse(0u), &ctx, depth) == NULL);
+    tc_dev_set_simd_mode(TC_SIMD_AUTO);
+    MT_CHECK(tc_simd_resolve_inverse_store(tc_simd_resolve_dequant_inverse(1u), &ctx, depth) == NULL);
+    const tc_dequant_inverse_fn inverse = tc_simd_resolve_dequant_inverse(0u);
+    MT_CHECK(tc_simd_resolve_inverse_store(inverse, &ctx, 16u) == NULL);
+    const tc_inverse_store_fn store = tc_simd_resolve_inverse_store(inverse, &ctx, depth);
+    MT_CHECK((store != NULL) == (tc_simd_avx2_enabled() != 0));
+    if (store == NULL) { return; }
+    const tc_inverse_store_fn generic = tc_simd_resolve_inverse_store(inverse, NULL, depth);
+    MT_CHECK(generic == store);
+
+    /* All valid row masks include DC. Exercise the repeated row, conservative
+     * masks, both clamp signs, and unaligned rows with guards on both sides. */
+    for (uint32_t mask = 1u; mask < 256u; mask += 2u) {
+        for (uint32_t trial = 0u; trial < 8u; ++trial) {
+            int32_t q[64] = { 0 };
+            for (uint32_t i = 0u; i < 64u; ++i) {
+                if ((mask & (1u << (i / 8u))) == 0u || trial == 0u) { continue; }
+                q[i] = (int32_t)(mt_rand_u64() % 4097u) - 2048;
+            }
+            if (trial == 1u) { q[0] = INT32_MIN; }
+            if (trial == 2u) { q[0] = INT32_MAX; }
+            check_inverse_store(store, &ctx, q, mask, depth);
+        }
+    }
+
+    const uint32_t steps[] = {1u, 128u, 2048u, 3457u, 8192u, 16384u, 16385u, 65536u};
+    for (size_t s = 0u; s < sizeof(steps) / sizeof(steps[0]); ++s) {
+        const uint32_t step = steps[s];
+        for (int i = 0; i < 64; ++i) { ctx.Q[i] = step; }
+        const tc_inverse_store_fn flat = tc_simd_resolve_inverse_store(inverse, &ctx, depth);
+        MT_CHECK(flat != NULL && (flat != generic) == (step <= 16384u));
+        if (flat == NULL) { continue; }
+
+        /* Even the dense block stays below both limits: 255 + 4*63*17 = 4539. */
+        for (uint32_t mask = 1u; mask < 256u; mask += 2u) {
+            int32_t q[64] = { 0 };
+            q[0] = (int32_t)(mt_rand_u64() % 511u) - 255;
+            for (uint32_t i = 1u; i < 64u; ++i) {
+                if ((mask & (1u << (i / 8u))) != 0u) {
+                    q[i] = (int32_t)(mt_rand_u64() % 35u) - 17;
+                }
+            }
+            check_inverse_store(flat, &ctx, q, mask, depth);
+        }
+
+        const int32_t dc_limit = TC_TRANSFORM_MAX_ABS_F / (int32_t)step;
+        for (int32_t sign = -1; sign <= 1; sign += 2) {
+            if (step == 8192u) {
+                /* Pixel (0,0) is exactly -sign * 422.5 before rounding. */
+                int32_t tie[64] = { 0 };
+                tie[0] = sign * 292;
+                tie[9] = -sign * 215;
+                check_inverse_store(flat, &ctx, tie, 3u, depth);
+            }
+            if (step == 16384u) {
+                /* Exactly +/-84.5 before rounding. A single active row
+                 * also takes the fast path that replicates the output. */
+                int32_t tie[64] = { 0 };
+                tie[0] = sign * 352;
+                tie[1] = -sign * 149;
+                check_inverse_store(flat, &ctx, tie, 1u, depth);
+            }
+            /* Every horizontal lane, including both halves of the paired
+             * rows. Hit the 5*q packing bound or the AC magnitude limit. */
+            for (uint32_t i = 0u; i < 64u; ++i) {
+                int32_t peak[64] = { 0 };
+                peak[i] = sign * (i == 0u ? 4800 : 1200);
+                check_inverse_store(flat, &ctx, peak, 1u | (1u << (i >> 3u)), depth);
+            }
+            for (int32_t offset = -1; offset <= 1; ++offset) {
+                /* |dc| + 4*sum(|ac|) = 4799, 4800, 4801. */
+                int32_t q[64] = { 0 };
+                q[0] = sign * (600 + offset);
+                q[9] = -sign * 1050;
+                check_inverse_store(flat, &ctx, q, 3u, depth);
+                /* At step 16384, AC 518 nearly cancels DC 2048 in a corner,
+                 * making a missed coefficient clamp visible after clipping. */
+                q[0] = sign * (dc_limit + offset);
+                q[9] = -sign * (step == 16384u ? 518 : 1);
+                check_inverse_store(flat, &ctx, q, 3u, depth);
+            }
+        }
+        int32_t extreme[64] = { 0 };
+        extreme[2] = -32768;
+        extreme[18] = -32768; /* Saturating unsigned add in the same lane. */
+        check_inverse_store(flat, &ctx, extreme, 5u, depth);
+        memset(extreme, 0, sizeof(extreme));
+        extreme[7] = INT32_MIN;
+        extreme[63] = INT32_MIN; /* Sum of magnitudes overflows uint32_t. */
+        check_inverse_store(flat, &ctx, extreme, 0x81u, depth);
+        extreme[0] = INT32_MIN;
+        extreme[63] = INT32_MAX;
+        check_inverse_store(flat, &ctx, extreme, 0x81u, depth);
+
+        /* A mismatch in just the last position must reject the flat kernel. */
+        ctx.Q[63] += 4096u;
+        const tc_inverse_store_fn varied = tc_simd_resolve_inverse_store(inverse, &ctx, depth);
+        MT_CHECK(varied == generic);
+        int32_t q[64] = { 0 };
+        q[63] = -19;
+        if (varied != NULL) { check_inverse_store(varied, &ctx, q, 0x81u, depth); }
+    }
+    memset(ctx.Q, 0, sizeof(ctx.Q));
+    MT_CHECK(tc_simd_resolve_inverse_store(inverse, &ctx, depth) == generic);
+}
+
+/* Compare the fused target-grid store to a full scalar inverse with the
+ * same coefficient cutoff. Guard the unused rows, pitch and both edges. */
+static void test_reduced_store(uint8_t depth, uint8_t limit)
+{
+    enum { STRIDE = 9, COUNT = 5 * STRIDE };
+    const int32_t mid = 1 << (depth - 1u);
+    const int32_t max = 2 * mid - 1;
+    const unsigned divisor = limit == 10u ? 4u : 2u;
+    tc_dev_set_simd_mode(TC_SIMD_SCALAR);
+    MT_CHECK(tc_simd_resolve_reduced_store(tc_simd_resolve_dequant_inverse(0u), limit) == NULL);
+    tc_dev_set_simd_mode(TC_SIMD_AUTO);
+    MT_CHECK(tc_simd_resolve_reduced_store(tc_simd_resolve_dequant_inverse(1u), limit) == NULL);
+    const tc_dequant_inverse_fn inverse = tc_simd_resolve_dequant_inverse(0u);
+    MT_CHECK(tc_simd_resolve_reduced_store(inverse, 16u) == NULL);
+    const tc_reduced_store_fn store = tc_simd_resolve_reduced_store(inverse, limit);
+    MT_CHECK((store != NULL) == (tc_simd_avx2_enabled() != 0));
+    if (!store) { return; }
+    tc_quant_ctx ctx;
+    for (unsigned trial = 0; trial < 384u; ++trial) {
+        tc_quant_ctx_init_bd(&ctx, tc_qmatrix_by_id(trial % 2u)->luma, 35u + trial % 56u, depth);
+        int32_t q[64] = {0}, dequant[64], reference[64];
+        if (trial < 64u) {
+            q[trial] = (trial & 1u) ? -61 : 61;
+        } else {
+            for (unsigned i = 0; i < 64u; ++i) {
+                if ((mt_rand_u64() & (trial % 8u)) == 0u) {
+                    q[i] = (int32_t)(mt_rand_u64() % 127u) - 63;
+                }
+            }
+            if (trial % 5u == 0u) { q[kTcZigzag[limit]] = INT32_MIN; }
+            if (trial % 7u == 0u) { q[0] = INT32_MAX; }
+        }
+        tc_dequant_block_ctx(&ctx, q, dequant);
+        for (unsigned i = limit + 1u; i < 64u; ++i) { dequant[kTcZigzag[i]] = 0; }
+        tc_transform_inverse_8x8_scalar(dequant, reference);
+        uint16_t dst[COUNT], expected[COUNT];
+        memset(dst, 0xff, sizeof(dst));
+        memset(expected, 0xff, sizeof(expected));
+        for (unsigned y = 0; y < 8u; y += divisor) {
+            for (unsigned x = 0; x < 8u; x += divisor) {
+                const int32_t v = mid + reference[y * 8u + x];
+                expected[(y / divisor) * STRIDE + x / divisor + 1u] =
+                    (uint16_t)(v < 0 ? 0 : v > max ? max : v);
+            }
+        }
+        store(&ctx, q, dst + 1, STRIDE, mid);
+        MT_CHECK(memcmp(dst, expected, sizeof(dst)) == 0);
+    }
+}
+
 int main(void)
 {
+#if defined(__x86_64__) || defined(_M_X64)
+    MT_CHECK(tc_simd_have_avx2());
+    if ((tc_internal_cpu_flags() & TOPOS_CPU_X86_AVX2) != 0u) {
+        tc_dev_set_simd_mode(TC_SIMD_AUTO);
+        MT_CHECK(strcmp(tc_dev_simd_backend(), "avx2") == 0);
+        MT_CHECK(tc_simd_avx2_enabled());
+        tc_dev_set_simd_mode(TC_SIMD_SCALAR);
+        MT_CHECK(strcmp(tc_dev_simd_backend(), "scalar") == 0);
+        MT_CHECK(!tc_simd_avx2_enabled());
+        tc_dev_set_simd_mode(TC_SIMD_AUTO);
+    }
+#endif
     const int16_t* M = tc_transform_matrix();
     const uint32_t* W = tc_transform_weights();
     const uint32_t* E = tc_transform_energies();
@@ -229,6 +433,54 @@ int main(void)
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /* A single (3,3) coefficient at the dequant clamp produces exact
+     * half-integer samples at x,y=3 or 4: W[3,3] * 8 * 8 / 128 = 3921.5.
+     * The mirrored sample has the opposite sign and rounds away from zero. */
+    {
+        tc_quant_ctx ctx = {0};
+        int32_t q[64] = {0};
+        int32_t xh[64];
+        const uint32_t coefficient = 3u * 8u + 3u;
+        ctx.Q[coefficient] = 1u;
+        q[coefficient] = TC_TRANSFORM_MAX_ABS_F;
+        tc_simd_dequant_inverse_8x8(&ctx, q, xh, 1u | (1u << 3));
+        MT_CHECK_EQ_I64(xh[3u * 8u + 3u], 3922);
+        MT_CHECK_EQ_I64(xh[3u * 8u + 4u], -3922);
+        MT_CHECK_EQ_I64(xh[4u * 8u + 3u], -3922);
+        MT_CHECK_EQ_I64(xh[4u * 8u + 4u], 3922);
+
+        q[coefficient] = TC_TRANSFORM_MAX_ABS_F - 1;
+        tc_simd_dequant_inverse_8x8(&ctx, q, xh, 1u | (1u << 3));
+        MT_CHECK_EQ_I64(xh[3u * 8u + 3u], 3921);
+        MT_CHECK_EQ_I64(xh[3u * 8u + 4u], -3921);
+        MT_CHECK_EQ_I64(xh[4u * 8u + 3u], -3921);
+        MT_CHECK_EQ_I64(xh[4u * 8u + 4u], 3921);
+    }
+
+    /* At the dequant clamp, align all active contributions to one sample.
+     * Exercise every decoder row mask, both signs, and mirrored output. */
+    {
+        tc_quant_ctx ctx = {0};
+        for (int i = 0; i < 64; ++i) { ctx.Q[i] = 1u; }
+        for (uint32_t mask = 1u; mask < 256u; mask += 2u) {
+            for (int sign = -1; sign <= 1; sign += 2) {
+                int32_t q[64] = {0};
+                int32_t expected[64], actual[64];
+                for (int u = 0; u < 8; ++u) {
+                    if ((mask & (1u << u)) == 0u) { continue; }
+                    for (int v = 0; v < 8; ++v) {
+                        const int basis = M[u * 8 + 3] * M[v * 8 + 4];
+                        q[u * 8 + v] = sign * (basis < 0 ? -TC_TRANSFORM_MAX_ABS_F
+                                                         : TC_TRANSFORM_MAX_ABS_F);
+                    }
+                }
+                tc_transform_inverse_8x8_scalar(q, expected);
+                tc_simd_dequant_inverse_8x8(&ctx, q, actual, mask);
+                MT_CHECK(memcmp(actual, expected, sizeof(expected)) == 0);
             }
         }
     }
@@ -562,7 +814,7 @@ int main(void)
         tc_quant_ctx ctx;
         tc_quant_ctx_init_bd(&ctx, qmf, 0u, 16u);
         MT_CHECK_EQ_U64(ctx.Q[0], 1ull);
-        MT_CHECK_EQ_U64(ctx.exact_div, 1ull);
+        MT_CHECK_EQ_U64(ctx.wide_div, 1ull);
         int worst = 0;
         for (int blk = 0; blk < 512; ++blk) {
             int32_t x[64];
@@ -605,5 +857,65 @@ int main(void)
         }
     }
 
+    /* With only coefficient row 0 populated all reconstructed rows agree.
+     * Compare runtime SIMD against the scalar path, including both clamp signs. */
+    {
+        uint16_t qmf[64];
+        for (int i = 0; i < 64; ++i) { qmf[i] = 16u; }
+        const tc_single_ac_store_fn single_ac =
+            tc_simd_resolve_single_ac_store(tc_simd_resolve_dequant_inverse(0u));
+        for (uint8_t depth = 8u; depth <= 12u; depth += 2u) {
+            tc_quant_ctx ctx;
+            tc_quant_ctx_init_bd(&ctx, qmf, 39u, depth);
+            for (int block = 0; block < 128; ++block) {
+                int32_t q[64] = { 0 };
+                int32_t dequant[64], reference[64], actual[64];
+                for (int i = 0; i < 8; ++i) {
+                    q[i] = (int32_t)(mt_rand_u64() % 65536u) - 32768;
+                }
+                tc_dequant_block_ctx(&ctx, q, dequant);
+                tc_transform_inverse_8x8_scalar(dequant, reference);
+                tc_simd_dequant_inverse_8x8(&ctx, q, actual, 1u);
+                MT_CHECK(memcmp(actual, reference, sizeof(actual)) == 0);
+
+                if (single_ac != NULL) {
+                    enum { STRIDE = 13 };
+                    const uint32_t natural = (uint32_t)block % 63u + 1u;
+                    const int32_t dc = q[0];
+                    const int32_t ac = q[1];
+                    const int32_t mid = 1 << (depth - 1u);
+                    const uint16_t max = (uint16_t)((1u << depth) - 1u);
+                    uint16_t pixels[8 * STRIDE];
+                    memset(q, 0, sizeof(q));
+                    memset(pixels, 0xff, sizeof(pixels));
+                    q[0] = dc;
+                    q[natural] = ac;
+                    tc_dequant_block_ctx(&ctx, q, dequant);
+                    tc_transform_inverse_8x8_scalar(dequant, reference);
+                    single_ac(&ctx, dc, natural, ac, pixels + 1, STRIDE, mid, max);
+                    for (int y = 0; y < 8; ++y) {
+                        MT_CHECK_EQ_U64(pixels[y * STRIDE], UINT16_MAX);
+                        for (int x = 0; x < 8; ++x) {
+                            int32_t value = reference[y * 8 + x] + mid;
+                            if (value < 0) { value = 0; }
+                            if (value > max) { value = max; }
+                            MT_CHECK_EQ_I64(pixels[y * STRIDE + x + 1], value);
+                        }
+                        for (int x = 9; x < STRIDE; ++x) {
+                            MT_CHECK_EQ_U64(pixels[y * STRIDE + x], UINT16_MAX);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    test_inverse_store(10u);
+    test_inverse_store(12u);
+    for (uint8_t d = 10; d <= 12; d += 2) {
+        test_reduced_store(d, 10u);
+        test_reduced_store(d, 24u);
+        test_reduced_store(d, 63u);
+    }
     return MT_MAIN_RETURN();
 }

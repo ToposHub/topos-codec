@@ -1,4 +1,4 @@
-/* color_convert 的 SIMD 内核接口（u8 输入族）。
+/* color_convert 的 SIMD 内核接口（u8/u16 输入族）。
  *
  * 位精确契约：AVX2 内核与 color_convert.c 的标量路径**逐位一致**——
  *  - 浮点除法用 _mm256_div_ps（IEEE 正确舍入 = 标量 divss 逐位一致），
@@ -18,7 +18,7 @@
  * user = 调用方（color_convert.c）的 cvt_ctx。 */
 typedef void (*tc_cvt_tail_fn)(void* user, uint32_t y, uint32_t x0);
 
-/* u8 输入族 SIMD 上下文（由 cvt_ctx 逐字段镜像填充；float 值原样传递）。 */
+/* u8/u16 输入族 SIMD 上下文（由 cvt_ctx 逐字段镜像填充；float 值原样传递）。 */
 typedef struct tc_cvt_simd_ctx {
     const uint8_t* src;
     uint32_t src_stride;   /* 字节/行（已解析，非 0） */
@@ -30,8 +30,9 @@ typedef struct tc_cvt_simd_ctx {
     uint32_t width;
     uint32_t mode;         /* TOPOS_CVT_OUT_* */
     uint32_t nch;          /* 3 或 4 */
-    uint32_t ro, go, bo;   /* 通道偏移（样本 = 字节） */
-    float    norm_div;     /* 255.0f（u8 族恒定） */
+    uint32_t smp;          /* 每个通道占用的字节数 */
+    uint32_t ro, go, bo;   /* 通道偏移（样本单位） */
+    float    norm_div;     /* 255.0f 或 65535.0f */
     float    kr, kb, kf;   /* kf = (float)(1-kr-kb)（double 求值一次舍入） */
     float    du, dv;
     float    y_mult, y_off, c_mult, c_off;
@@ -49,7 +50,7 @@ int tc_cvt_have_avx2(void);
 void tc_dev_cvt_simd_set(int32_t mode);
 
 /* 处理行区间 [y0, y1) 的向量宽度主体；行尾经 tail 回调补齐。 */
-void tc_cvt_rows_u8_avx2(const tc_cvt_simd_ctx* c, uint32_t y0, uint32_t y1,
+void tc_cvt_rows_avx2(const tc_cvt_simd_ctx* c, uint32_t y0, uint32_t y1,
                          tc_cvt_tail_fn tail, void* user);
 
 #endif /* TOPOS_INTERNAL_COLOR_CONVERT_SIMD_H */

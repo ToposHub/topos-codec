@@ -19,7 +19,7 @@ Topos Codec 是一个面向实际媒体制作流程的原生 C11 编码器与 SD
 ## 设计重点
 
 - **一套体系覆盖完整流程**：代理、剪辑中间片、调色、VFX、图片序列、HDR 和 RAW 使用统一能力模型。
-- **高精度工作格式**：支持 10/12-bit 视频与图片路径、16-bit 扩展、半浮点图片档，以及 12/16-bit CFA RAW。
+- **高精度工作格式**：支持 10/12-bit 视频与图片路径、16-bit 扩展、HALF 和 TOPOS FLOAT 图片档，以及 12/16-bit CFA RAW。
 - **确定性输出**：提供固定 QP、目标码率、冻结 golden vector、显式元数据和稳定错误码，便于复现与回归。
 - **适合剪辑与合成**：帧内档支持随机访问；LP 档使用小型 IP-2 micro-GOP，适合缓存和预览。
 - **原生性能路径**：C11 实现、AVX2/NEON 运行时分发、条带并行和有界线程池。
@@ -32,6 +32,7 @@ Topos Codec 是一个面向实际媒体制作流程的原生 C11 编码器与 SD
 
 | 档位 | 编码模型 | 精度 / 采样 | 典型用途 |
 | --- | --- | --- | --- |
+| **Topos 422 Net Proxy** | 帧内 | 10-bit YUV 4:2:2 | 低带宽审片、网络代理 |
 | **Topos 422 Proxy** | 帧内 | 10-bit YUV 4:2:2 | 离线代理、远程剪辑 |
 | **Topos 422 LT** | 帧内 | 10-bit YUV 4:2:2 | 轻量中间片、粗剪 |
 | **Topos 422** | 帧内 | 10-bit YUV 4:2:2 | 常规剪辑、渲染缓存 |
@@ -41,18 +42,19 @@ Topos Codec 是一个面向实际媒体制作流程的原生 C11 编码器与 SD
 | **Topos 422 LP** | IP-2 micro-GOP | 10-bit YUV 4:2:2，不带 Alpha | 快速预览、转码缓存 |
 | **Topos RAW** | CFA 帧内 | 12/16-bit Bayer 相位平面，不带 Alpha | RAW→RAW 相机中间片 |
 
-视频档位统一使用 MOV 容器，并在文件内记录几何、色彩、范围、Alpha 和传输特性元数据。目标码率、QP 范围和 profile 字节以[能力清单](native/docs/capability_manifest.json)和[视频白皮书](Topos_Codec_白皮书.md)为准。
+视频档位使用 MOV 容器。可在[视频白皮书](Topos_Codec_白皮书.md#budget)估算码率和存储空间，在[能力清单](docs/capability_manifest.json)核对格式组合。
 
 ### 静态图片（`.toos`）
 
 | 家族 | 可用档位 | 编码样本域 | 典型用途 |
 | --- | --- | --- | --- |
 | **Topos 422** | Low / Medium / High / Ultra | 10-bit YUV 4:2:2 | 审片、图片序列、剪辑缓存 |
-| **Topos 444** | High / Ultra | 10 或 12-bit GBR 4:4:4 | 合成、高保真图片 |
-| **Topos float** | Low / Medium / High / Ultra | 16-bit half float | 线性 HDR、合成中间片 |
+| **Topos 444** | High / Ultra | 10-bit GBR 4:4:4 | 合成、高保真图片 |
+| **Topos HALF** | Low / Medium / High / Ultra | 16-bit half float | 线性 HDR、合成中间片 |
+| **TOPOS FLOAT** | Proxy / LT / Standard / HQ / XQ | 10/12-bit 压扩 GBR，可选无损 binary16 Alpha | 场景线性 HDR、预览与合成 |
 | **Topos RAW** | 12-bit 或 16-bit × 2:1 / 4:1 / 6:1 / 8:1 / 12:1 / 16:1 | CFA 相位平面 | 相机 RAW 图片序列、归档 |
 
-`.toos` 使用 TPIM 信封包裹与视频相同的帧编码核心，支持明确的 Alpha 语义、GBR 直通、原子写入和序列工作流。应用可以在 API 边界使用 Float32 缓冲；当前落盘的浮点档是 half-float（`float16`）。完整 22 档注册表见[图片白皮书](Topos_Image_白皮书.md)。
+`.toos` 的 [27 个图片档位](docs/image/capability_manifest.json)包括原有的 4 个 HALF 档和新增的 5 个 TOPOS FLOAT 档。两者均可解码为线性 float16 平面。FLOAT 对颜色做有损压扩，保留负值和超过 1.0 的高光范围。旧版读取器可能无法打开新文件，交换前请确认支持 [Profile 5](docs/image/topos_image_file_spec_v0.md)。[图片白皮书](Topos_Image_白皮书.md#example)提供五档对照实验。
 
 ## 标准品牌素材
 
@@ -99,6 +101,7 @@ ctest --test-dir build/release --output-on-failure
 运行完整本地门禁（包括 sanitizer、一致性、fuzz 回放、CLI、ABI 和绑定冒烟测试）：
 
 ```bash
+python3 -m pip install -e '.[dev]'
 bash native/run_tests.sh
 ```
 
@@ -107,13 +110,32 @@ bash native/run_tests.sh
 先构建原生库，然后通过环境变量指定，或把库复制到 Python 包目录：
 
 ```bash
-TOPOS_CODEC_LIB="$PWD/build/release/libtopos_codec.dylib" \
+TOPOS_CODEC_LIB="$PWD/build/release/topos_codec.dylib" \
   PYTHONPATH=python python3 native/examples/topos_roundtrip.py
 
 python3 -m pip install .
 ```
 
 Linux 使用生成的 `.so`，Windows 使用生成的 `.dll`。打包 wheel 时需要先生成对应平台的原生库。完整 CMake、C、Python 和发布示例见 [docs/SDK.md](docs/SDK.md)。
+
+### TOPOS FLOAT 示例
+
+将按 G、B、R 顺序排列的三个小端 binary16 线性平面编码为 HQ 档。
+
+```bash
+build/release/toos encode scene.raw -o scene.toos --width 1920 --height 1080 --tier float-hq
+build/release/toos verify scene.toos --deep
+python3 -m pip install -e '.[preview]'
+```
+
+```python
+from topos_codec import ToposImageCodec
+
+planes, info, metadata = ToposImageCodec().decode_float("scene.toos", target_size=(960, 540))
+green, blue, red = planes[:3]
+```
+
+`preview` 安装 OpenCV，用于需要软件缩放的预览。C 接口的原始码值还需逆映射，读取线性平面可直接用 `tc_image_decode_float_prepared()`。详见[图片 SDK](docs/image/SDK.md)。
 
 ### 检查与测量
 

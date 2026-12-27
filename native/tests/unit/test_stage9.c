@@ -12,6 +12,7 @@
 #include "bitstream/bitio.h"
 #include "codec/codec.h"
 #include "entropy/rice.h"
+#include "entropy/scan.h"
 #include "common/tpool.h"
 #include "simd/dispatch.h"
 #include "transform/fastdiv.h"
@@ -114,6 +115,81 @@ static void test_quant_ctx_differential(void)
     }
 }
 
+static void test_wide_quantization(void)
+{
+    const uint32_t divisors[] = {
+        1u, 2u, 3u, 7u, 1024u, 32767u, 32769u, TC_FASTDIV_D_MAX,
+        TC_FASTDIV_D_MAX + 1u, UINT32_C(1) << 31u, UINT32_MAX - 1u, UINT32_MAX,
+    };
+    for (size_t i = 0; i < sizeof(divisors) / sizeof(divisors[0]); ++i) {
+        const uint32_t d = divisors[i];
+        tc_fastdiv divider;
+        tc_fastdiv_init_wide(d, &divider);
+        const uint32_t boundaries[] = {0u, 1u, d - 1u, d, UINT32_MAX - 1u, UINT32_MAX};
+        for (size_t j = 0; j < sizeof(boundaries) / sizeof(boundaries[0]); ++j) {
+            const uint32_t n = boundaries[j];
+            MT_CHECK_EQ_U64(tc_fastdiv_apply_wide(n, &divider), n / d);
+        }
+        for (int j = 0; j < 1024; ++j) {
+            const uint32_t n = (uint32_t)rng_u64();
+            MT_CHECK_EQ_U64(tc_fastdiv_apply_wide(n, &divider), n / d);
+        }
+    }
+
+    uint16_t boundary_matrix[64];
+    for (int i = 0; i < 64; ++i) {
+        const uint16_t weights[] = {0u, 16u, 655u, 4095u, UINT16_MAX};
+        boundary_matrix[i] = weights[i % 5];
+    }
+    tc_dev_set_simd_mode(TC_SIMD_AUTO);
+    const tc_quant_nat_fn natural = tc_simd_resolve_quant_nat(1u);
+    const tc_quant_zz_fn zigzag = tc_simd_resolve_quant_zz(1u);
+    for (uint32_t matrix_id = 0u; matrix_id <= 5u; ++matrix_id) {
+        const tc_qmatrix_set* matrix = tc_qmatrix_by_id(matrix_id);
+        const uint16_t* weights = matrix != NULL ? matrix->luma : boundary_matrix;
+        for (uint32_t qp = 0; qp <= TC_QP_MAX; ++qp) {
+            for (uint32_t table = TC_QPTBL_CLASSIC; table <= TC_QPTBL_REFINED; ++table) {
+                for (uint8_t bd = 13u; bd <= 16u; bd += 3u) {
+                    tc_quant_ctx ctx;
+                    tc_quant_ctx_init_bd_tbl_dz(&ctx, weights, qp, bd, table, (qp & 1u) != 0u);
+                    for (int block = 0; block < 7; ++block) {
+                        int32_t input[64], reference[64], actual[64], scanned[64];
+                        uint64_t expected_mask = 0u, mask = 0u, zigzag_mask = 0u;
+                        for (int i = 0; i < 64; ++i) {
+                            const uint32_t q = ctx.Q[i];
+                            const uint32_t bias = ctx.half[i] - ctx.dz[i];
+                            const int64_t boundary = (int64_t)q - bias;
+                            const int32_t inputs[] = {
+                                INT32_MIN, INT32_MAX, 0,
+                                (int32_t)boundary - 1, (int32_t)boundary,
+                                -(int32_t)boundary - 1,
+                                (int32_t)(rng_u64() % 1100000000u) - 550000000,
+                            };
+                            input[i] = inputs[block];
+                            int64_t v = input[i];
+                            if (v > ctx.f_clamp) { v = ctx.f_clamp; }
+                            if (v < -ctx.f_clamp) { v = -ctx.f_clamp; }
+                            const int64_t rounded = ((v < 0 ? -v : v) + bias) / q;
+                            reference[i] = (int32_t)(v < 0 ? -rounded : rounded);
+                            expected_mask |= (uint64_t)(rounded != 0) << i;
+                        }
+                        tc_quant_block_ctx(&ctx, input, actual);
+                        MT_CHECK(memcmp(reference, actual, sizeof(actual)) == 0);
+                        natural(&ctx, input, actual, &mask);
+                        MT_CHECK(memcmp(reference, actual, sizeof(actual)) == 0);
+                        MT_CHECK_EQ_U64(mask, expected_mask);
+                        zigzag(&ctx, input, scanned, &zigzag_mask);
+                        MT_CHECK_EQ_U64(zigzag_mask, tc_zz_mask_from_nat(expected_mask));
+                        for (int p = 0; p < 64; ++p) {
+                            MT_CHECK_EQ_I64(scanned[p], reference[kTcZigzag[p]]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /* ---- 2b. M10-6.3B gather 型量化内核差分（zigzag 直写 + 非零掩码） ---- */
 static void test_quant_zz_kernel_differential(void)
 {
@@ -160,18 +236,31 @@ static void test_quant_zz_kernel_differential(void)
 /* ---- 2c. P-速⑥ 自然序量化内核差分（免 gather：q 自然序 + 掩码翻译） ---- */
 static void test_quant_nat_kernel_differential(void)
 {
-    const tc_qmatrix_set* qms[2] = {tc_qmatrix_by_id(0u), tc_qmatrix_by_id(1u)};
+    /* A zero weight clamps Q to 1, while the large weights reach the
+     * scalar fallback at high QP. The low-QP cases also include powers of two. */
+    uint16_t boundary_matrix[64];
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        const uint16_t weights[] = {0u, 16u, 32u, 16384u};
+        boundary_matrix[i] = weights[i % 4u];
+    }
     for (int mode = 0; mode < 2; ++mode) {
         if (mode == 0) { tc_dev_set_simd_mode(TC_SIMD_SCALAR); }
         else { tc_dev_set_simd_mode(TC_SIMD_AUTO); }
         tc_quant_nat_fn fn = tc_simd_resolve_quant_nat(0u);
         MT_CHECK(fn != NULL);
-        for (int mi = 0; mi < 2; ++mi) {
-            const uint16_t* mats[2] = {qms[mi]->luma, qms[mi]->chroma};
-            for (int m = 0; m < 2; ++m) {
-                for (uint32_t qp = 0u; qp < 64u; ++qp) {
+        for (uint32_t mi = 0; mi <= 5u; ++mi) {
+            const tc_qmatrix_set* matrix = tc_qmatrix_by_id(mi);
+            const uint16_t* mats[2] = {matrix != NULL ? matrix->luma : boundary_matrix,
+                                       matrix != NULL ? matrix->chroma : NULL};
+            for (int m = 0; m < 2 && mats[m] != NULL; ++m) {
+                const uint32_t count = TC_QP_MAX + 1u;
+                for (uint32_t step = 0u; step < 4u * count; ++step) {
+                    const uint32_t qp = step % count;
+                    const uint32_t table = (step / count) % 2u == 0u
+                        ? TC_QPTBL_CLASSIC : TC_QPTBL_REFINED;
+                    const bool eighth_deadzone = step >= 2u * count;
                     tc_quant_ctx ctx;
-                    tc_quant_ctx_init(&ctx, mats[m], qp);
+                    tc_quant_ctx_init_bd_tbl_dz(&ctx, mats[m], qp, 12u, table, eighth_deadzone);
                     for (int blk = 0; blk < 16; ++blk) {
                         int32_t F[64], ref_nat[64], got[64];
                         for (int i = 0; i < 64; ++i) {
@@ -180,6 +269,7 @@ static void test_quant_nat_kernel_differential(void)
                             else if (r < 16u) { F[i] = TC_TRANSFORM_MAX_ABS_F; }
                             else if (r < 24u) { F[i] = -TC_TRANSFORM_MAX_ABS_F; }
                             else if (r < 30u) { F[i] = TC_TRANSFORM_MAX_ABS_F + 5; /* 钳位 */ }
+                            else if (r < 36u) { F[i] = INT32_MIN; }
                             else { F[i] = (int32_t)(rng_u64() % 40000000ull) - 20000000; }
                         }
                         tc_quant_block_ctx(&ctx, F, ref_nat);
@@ -938,6 +1028,7 @@ static void test_aq_fixed_qp_activation(void)
 int main(void)
 {
     test_fastdiv();
+    test_wide_quantization();
     test_quant_ctx_differential();
     test_quant_zz_kernel_differential();
     test_quant_nat_kernel_differential();

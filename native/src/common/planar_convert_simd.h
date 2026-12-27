@@ -21,6 +21,9 @@ typedef struct tc_planar_convert_simd_ctx {
 #if defined(__x86_64__) || defined(_M_X64)
 void tc_planar_convert_rows_avx2(const tc_planar_convert_simd_ctx* ctx,
                                   uint32_t y0, uint32_t y1);
+void tc_widen_yuv8_avx2(const uint8_t* src, uint16_t* dst, size_t samples);
+void tc_upsample_chroma8_avx2(const uint8_t* src, uint16_t* dst,
+                             size_t width, size_t height);
 #endif
 
 #endif /* TOPOS_INTERNAL_PLANAR_CONVERT_SIMD_H */

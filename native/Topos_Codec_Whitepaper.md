@@ -1,471 +1,232 @@
-# Topos Video Codec White Paper
+# Topos Video Codec Whitepaper
 
-**All-Intra Mezzanine Codec Engine · V1 Preview (10/12/16-bit 4:2:2 / 4:4:4 / GBR)**
+**From editing proxies to camera RAW** · v0.1.0-preview · Apache-2.0
 
-Version 1.1 · 2026-09-21 · Released under the Apache License 2.0
+[简体中文](Topos_Codec_白皮书.md) · [Image whitepaper](Topos_Image_Whitepaper.md) · [Project overview](../README.md)
 
----
+Topos encodes each picture as a **TPIC packet** and places the packets on a MOV timeline. Intra tiers let an editor open any frame independently. For sequential playback, 422 LP can reduce repetition between nearby frames. The RAW path keeps sensor samples separate so that the colorist can defer demosaicing.
 
-> **Trademark & affiliation notice.** Topos Video Codec is an independent,
-> originally developed codec format. It is not affiliated with, sponsored by,
-> or endorsed by Apple Inc., Avid Technology, Inc., or Blackmagic Design Pty
-> Ltd. The names Apple, ProRes and QuickTime (trademarks of Apple Inc.,
-> registered in the U.S. and other countries), DNxHR (trademark of Avid
-> Technology, Inc.) and DaVinci Resolve (trademark of Blackmagic Design Pty
-> Ltd.) appear in this document solely to identify and compare the respective
-> technologies. All comparative figures in this paper are measured against
-> FFmpeg's open-source software implementations under the bundled benchmark
-> protocol — not against any vendor's official implementation.
+This paper covers tier selection, storage planning and a round trip using the public tools. For an exchange between systems, test a representative clip on the receiving decoder before committing to a preset.
 
-## 1. Introduction
+[Tiers](#choose) · [Budget](#budget) · [Pipeline](#pipeline) · [Interchange](#interop) · [Example](#example) · [Measurements](#measure)
 
-Topos Video Codec (`libtopos_codec`) is an **all-intra video codec engine for
-mezzanine (intermediate) production workflows**, occupying the same ecosystem
-role as Apple ProRes and Avid DNxHR: providing an intermediate bitstream with
-**consistent quality, frame-independent access, inexpensive decoding, and
-multi-generation stability** for editing, grading, compositing, and
-multi-pass rendering.
+<a id="choose"></a>
 
-Unlike comparable formats, Topos was designed from day one for
-**real-time, high-resolution workflows**:
+## 1. Choose a tier by source and access pattern
 
-- **Pure C11, zero third-party dependencies** — the library links only libc
-  and pthread/Win32 threading primitives. There is no FFmpeg or third-party
-  library dependency, so it can be embedded in any host application without
-  transitive dependencies.
-- **Explicitly queryable quality and bitrate** — the seven profiles are exposed
-  as machine-readable *capability declarations*, not implicit parameters;
-  bitrate targets, bit depth, and alpha policy are all introspectable.
-- **Deterministic frame-level rate control** — given a target bitrate, each
-  frame independently performs an exact QP search with reproducible output.
-- **Self-describing bitstream** — decoders negotiate the format from the
-  frame header; files written by older versions remain readable forever.
+| Workflow | Starting point | What matters |
+| --- | --- | --- |
+| Remote review and offline editing | 422 Net Proxy or 422 Proxy | Both offer independent 10-bit 4:2:2 frames. Net Proxy uses a smaller target budget |
+| Editorial, render caches and intermediates | 422 LT or 422 | LT saves space. Standard gives texture and grain more room |
+| Grading and high bit depth masters | 422 HQ | Select the pixel format explicitly. HQ accepts 10, 12 and 16 bits and can also carry 4:4:4 |
+| Titles, keys and motion graphics | 4444 or 4444 XQ | Full chroma sampling preserves spatial color detail. XQ takes 12 bits. Choose 4444 for 16-bit sources |
+| Sequential playback caches | 422 LP | Can reuse information from the preceding frame. Seeking to a P frame requires its reference. No alpha |
+| Deferred white balance and demosaicing | RAW | Preserves Bayer phase planes. The receiving application needs camera metadata and a development pipeline |
 
-This paper is written for integrators, workflow engineers, and format
-evaluators. It describes the design goals, the profile family, technical
-specifications, and usage. Deeper detail is available in the companion
-specifications (`docs/bitstream_spec_v2.md`, `docs/container_spec_v1.md`, `docs/SDK.md`).
+**Example**　A colored title on transparency still shares horizontal chroma samples in 4:2:2 even at high bitrates. For further compositing, choose GBR 4:4:4 and the correct alpha association first, then compare quality settings. For individually replaceable frames with negative values and highlights above 1.0, consider a [TOPOS FLOAT sequence](Topos_Image_Whitepaper.md#float).
 
-## 2. Design Goals
+### Nine video tiers
 
-| Goal | Description |
-| --- | --- |
-| Production-grade quality | 10/12/16-bit quantization, exactly invertible integer transform, frozen quantization matrix (QM v1.1) — no quality drift across generations |
-| Real-time decoding | All-intra + O(1) indexed random access: ≈ 5 ms/frame at 1080p, ≈ 13 ms/frame at 4K (see §8) |
-| Deterministic output | Same input plus same parameters always yields the same bitstream; frozen golden vectors verify byte-exact reproducibility |
-| Portable, zero dependencies | C11 + libc + pthread; first-class CI on Linux / macOS (universal) / Windows (MSVC & MinGW) |
-| Explicit capability negotiation | Profiles are queryable capabilities (`tc_query_support` / capability manifest); implicit parameter guessing is disallowed |
-| Mezzanine purity | Pixel format and color metadata travel with the stream; v1.1 adds an optional single audio track (lossless lpcm / AAC delivery, ADR-C051); the video-only file form is unchanged |
+The table uses the Python registry's `tier_id`. A **tier** selects an encoding policy. A **profile** constrains what a decoder must support. Several tiers share a profile. Also inspect the pixel format, bit depth, frame type and feature flags.
 
-## 3. Technical Overview
+| Tier | ID | Bitstream profile | Sampling | Bits |
+| --- | --- | --- | --- | --- |
+| Topos 422 Net Proxy | `netproxy` | 3 | YUV 4:2:2 | 10 |
+| Topos 422 Proxy | `proxy` | 3 | YUV 4:2:2 | 10 |
+| Topos 422 LT | `lt` | 3 | YUV 4:2:2 | 10 |
+| Topos 422 | `standard` | 3 | YUV 4:2:2 | 10 |
+| Topos 422 HQ | `hq` | 3 | YUV 4:2:2 / 4:4:4 / GBR | 10/12/16 |
+| Topos 4444 | `4444` | 5 | YUV 4:4:4 / GBR | 10/12/16 |
+| Topos 4444 XQ | `4444xq` | 6 | YUV 4:4:4 / GBR | 12 |
+| Topos 422 LP | `lp` | 3 | YUV 4:2:2 | 10 |
+| Topos RAW | `raw` | 7 | Bayer CFA | 12/16 |
 
-**Encoding pipeline** (per frame, no inter-frame prediction):
+The first seven tiers support optional alpha. YUV 4:2:2 has two half-width chroma planes. All three planes are full width for YUV 4:4:4 and GBR. GBR stores green, blue and red in that order. Check combinations in the [capability manifest](../docs/capability_manifest.json) and [preset definitions](../python/topos_codec/topos_profiles.py).
 
-```
-Input planes (YUV 4:2:2/4:4:4, GBR; 10/12/16-bit; optional alpha plane)
-  → exactly invertible integer transform (no floating-point drift)
-  → frozen quantization matrix QM v1.1 + per-tier target-bitrate QP search
-    (or explicit QP)
-  → entropy coding: V2 canonical VLC (default) / bounded Rice (V1, selectable)
-  → slice-parallel bitstream assembly (bounded resident thread pool,
-    runtime CPU-feature dispatch)
-  → MOV-derived container (.mov, FastStart metadata, O(1) sample index)
+<a id="budget"></a>
+
+## 2. Estimate bitrate and storage
+
+For the intra tiers below, `target_bpp` is the target number of bits per pixel per frame. Rates use decimal Mbps. Allow additional space for alpha, audio and the container.
+
+```text
+target bits/s = target_bpp × width × height × frames/s
+target bytes  = target_bpp × width × height × frames ÷ 8
 ```
 
-Key characteristics:
+| Tier | bpp | 1920 × 1080 @ 25 fps | 3840 × 2160 @ 25 fps | Alpha target / cap |
+| --- | --- | --- | --- | --- |
+| Topos 422 Net Proxy | 0.29108 | 15.1 Mbps | 60.4 Mbps | 20% / 25% |
+| Topos 422 Proxy | 0.64483 | 33.4 Mbps | 133.7 Mbps | 20% / 25% |
+| Topos 422 LT | 1.35234 | 70.1 Mbps | 280.4 Mbps | 20% / 25% |
+| Topos 422 | 2.11179 | 109.5 Mbps | 437.9 Mbps | 25% / 30% |
+| Topos 422 HQ | 3.15075 | 163.3 Mbps | 653.3 Mbps | 25% / 30% |
+| Topos 4444 | 4.26335 | 221.0 Mbps | 884.0 Mbps | 25% / 30% |
+| Topos 4444 XQ | 6.28784 | 326.0 Mbps | 1303.8 Mbps | 30% / 30% |
 
-- **Dual-mode entropy coding**: the default V2 canonical VLC saves
-  **23–32% bitrate at equal quality** versus the V1 bounded Rice coder; the
-  bitstream is self-describing, so V1 files remain decodable forever.
-- **Runtime-dispatched SIMD**: AVX2 (transform + RGB↔YUV color conversion)
-  and NEON (Apple silicon), selected via runtime CPU feature detection — no
-  multi-variant binaries.
-- **Exact color conversion**: RGB↔YUV with full/limited range and
-  BT.709/BT.2020-class matrices, bit-aligned against the reference floating
-  point implementation.
-- **Slice-level concealment**: on localized bitstream damage the decoder
-  conceals affected slices and returns `TC_WARN_CONCEALED` instead of failing
-  the frame.
-- **Streaming decoder**: a persistent decoder context supports frame-by-frame
-  and batch decoding with zero-copy plane output.
-- **Alpha channel**: every intra tier can optionally carry alpha
-  (approximation mode with 12-bit internal fidelity by default, delivered as
-  a8/a10/a12/a16) with an independent closed-loop bitrate budget (per-tier
-  budget ratio and hard cap); the LP inter-frame tier is explicitly
-  no-alpha.
+For **ten minutes of Topos 422 at 1920 × 1080 and 25 fps**, the target is about 547,376 bytes per frame. Across 15,000 frames that gives **8.21 GB**. Doubling both dimensions brings the estimate to 32.84 GB at the same tier and frame rate. For variable frame rates, use the actual frame count.
 
-## 4. The Topos Profile Family
+- **Fixed QP**　`tc_frame_encode` uses the selected quantization parameter. With the same format, matrix and coding tools, a higher QP generally reduces file size and can remove grain or fine texture.
+- **Target bytes**　`tc_frame_encode_sized` searches the allowed QP range. A packet can exceed the requested size even at the upper QP limit. For a strict delivery budget, check actual packet lengths and the final file, including audio, indexes and metadata.
+- **Alpha budget**　The [Python encoder](../python/topos_codec/topos_encoder.py) measures alpha payload relative to color payload. It preserves explicitly requested alpha precision. The default `record` policy logs overruns. Select `error` to reject them.
 
-The eight tiers mirror the positioning of the ProRes family to make workflow
-mapping easy. **422 Net Proxy / 422 Proxy / 422 LT / 422 / 422 HQ** share a
-single 4:2:2 bitstream profile (profile=3) and differ only in target bitrate
-and alpha policy (Net Proxy is the low-rate network tier, not a
-ProRes-comparable tier); **4444** (profile=5) and **4444 XQ** (profile=6)
-are independent bitstream profiles distinguished by the profile byte in the
-frame header; **422 LP** (v1.8, ADR-C056) is the first non-intra tier — an
-inter-frame micro-GOP (zero-motion IP-2, bitstream carrier V7-R3) with fixed
-anchor qp=72, no alpha, and no rate control; its size band sits at ≈89–94%
-of LT and it encodes in real time. Tier (quality) is orthogonal to
-inter-frameness: inter-frameness is self-described by the packet header,
-while the tier only describes quality-tier semantics. The video **RAW** tier
-(v1.9, ADR-C058, container tier 8) is declared ahead of its encode chain and
-activates with the video RAW productization.
-The `Topos` brand always precedes the tier name: these are distinct,
-self-contained Topos profiles, not interoperable with any other vendor's
-format.
+<a id="pipeline"></a>
 
-### 4.1 Tier Specification Table
+## 3. From planes to a seekable frame
 
-| Tier | Pixel format | Bit depth | Reference data rate @1080p25¹ | Target bpp² | Alpha budget / hard cap | Primary use |
+```mermaid
+flowchart LR
+    A["YUV / GBR / CFA"] --> B["Block transform and quantization"]
+    B --> C["Slice entropy coding"]
+    C --> D["TPIC packet"]
+    D --> E["MOV samples and index"]
+    F["Audio and timecode"] --> E
+```
+
+### Intra coding and low latency
+
+Ordinary intra tiers encode frames independently and can process slices in parallel. The high-level encoder defaults to [V7-R2 context rANS](../docs/bitstream_spec_v7r2_ctx.md). The encoder quantizes integer transform coefficients using a matrix and QP before entropy coding. Quantization and any chroma subsampling can discard detail. Test the last generation of a repeated transcode workflow.
+
+**422 LP** uses [V7-R3 IP-2 groups](../docs/bitstream_spec_v7r3_microgop.md). An I frame stands alone. A P frame encodes differences from the same pixel positions in the preceding reconstructed frame of its group, without motion vectors. A cut or large residual may trigger another I frame. The default anchor is QP 72. To seek to a P frame, start at its sync frame. This requires at most one additional frame of reconstruction.
+
+### Quantization, deblocking and previews
+
+On supported 10-bit 4:2:2 intra paths the encoder can use edge-balanced matrix QM4. Some combinations of tier and resolution use a flat matrix. Output deblocking smooths 8 × 8 boundaries. Standard and HQ can also select a finer high-QP step table at widths of 3840 pixels or more. Read the packet header for the actual matrix and features.
+
+Scaled requests can reduce reconstruction work. Use `--report` to see the selected path and dimensions. `TC_DECODE_FLAG_NO_DEBLOCK` changes the output pixels, so keep this setting fixed when comparing masters. The core dispatches to scalar, AVX2 or NEON implementations according to CPU capabilities. When running multiple streams, `tc_frame_encode_with_workers` can limit workers for an individual call.
+
+### What RAW preserves
+
+TRAW uses bitstream profile 7. Each Bayer cell supplies four samples stored in R, Gr, Gb and B phase planes. Gr and Gb are the green samples on the red and blue rows. RAW frames are independent and carry no alpha.
+
+| Ratio label | 2:1 | 4:1 | 6:1 | 8:1 | 12:1 | 16:1 |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Topos 422 Net Proxy** | YUV 4:2:2 | 10 | 15 Mbps | 0.291 | 20% / 25% | Low-bandwidth remote preview, network transcode (not ProRes-comparable) |
-| **Topos 422 Proxy** | YUV 4:2:2 | 10 | 33 Mbps | 0.645 | 20% / 25% | Offline proxies, remote editing |
-| **Topos 422 LT** | YUV 4:2:2 | 10 | 70 Mbps | 1.352 | 20% / 25% | Lightweight intermediates, rough cuts |
-| **Topos 422** (default) | YUV 4:2:2 | 10 | 109 Mbps | 2.112 | 25% / 30% | General editing, render caches |
-| **Topos 422 HQ** | YUV 4:2:2 / 4:4:4 / GBR | 10/12/16 | 163 Mbps | 3.151 | 25% / 30% | Grading, intermediate mastering |
-| **Topos 4444** | YUV/GBR 4:4:4 | 10/12/16 | 221 Mbps | 4.263 | 25% / 30% | VFX, motion graphics, compositing |
-| **Topos 4444 XQ** | YUV/GBR 4:4:4 | 12 | 326 Mbps | 6.288 | 30% / 30% | High-dynamic-range and multi-generation work |
-| **Topos 422 LP** (inter-frame) | YUV 4:2:2 | 10 | ≈42–64 Mbps (fixed anchor qp72) | — (no rate control) | no-alpha | Real-time rough-cut caches, fast transcodes |
+| 12-bit QP | 45 | 59 | 64 | 66 | 68 | 70 |
+| 16-bit QP | 51 | 72 | 76 | 78 | 80 | 82 |
 
-> ¹ Reference value from the same-master ProRes-parity corpus (2026-09-21
-> recalibration, v1.9). LP is a derived reference band: the actual rate
-> floats with content redundancy.
-> ² bits-per-pixel anchoring value: the target bitrate scales linearly with
-> resolution and frame rate, i.e. `bitrate ≈ bpp × width × height × fps`.
-> Tiers are tuning targets, not format ceilings — callers may substitute a
-> fixed QP (0–95) for the tier bitrate target, or a byte-exact budget
-> (`max_video_bytes` / `max_file_bytes`) for hard file-size caps.
-> Tier declarations have a single source: `src/shared/codec/topos_profiles.py`
-> (main repo) / `python/topos_codec/topos_profiles.py` (release package),
-> cross-pinned against `docs/capability_manifest.json`.
-> ³ v1.10 quantization matrices: the 4:2:2 tiers use `qmatrix_id=4`
-> "Edge-Balanced" — LF slightly coarser, HF finer (HF:LF step ratio ≈ 0.4) —
-> trading the flat-matrix LF surplus for edge fidelity. Measured at constant
-> file size (487-frame same-master corpus): edge PSNR +0.66/+0.54/+0.29 dB
-> (2K Proxy/Standard/HQ), +1.01/+0.78 dB (4K Proxy/LT); encode/decode speed
-> unchanged. At ≥3840 width the Standard/HQ operating points fall back to
-> flat (id=0) — measured negative there (Y≈52–60 dB near-transparent).
-> See `docs/topos_edge_jag_diagnosis_2026-09-21.md`.
-> ⁴ v1.11 output features (2026-09-21, "V7-R4/R5"): frame-header **flags**
-> bit 2 = *output deblocking* (post-loop, decoder-side 8×8-grid filter with
-> QP-adaptive strength and true-edge protection; spec in
-> `src/codec/deblock.h`) — enabled on all 4:2:2 10-bit video tiers. Flag
-> bit 3 = *refined QP-scale table* (QP ≥ 64 doubling rate slowed from
-> every 4 to every 6 QP; QP ≤ 63 bit-identical to the frozen table) —
-> enabled only on 4K Standard/HQ (A/B: +0.53 dB PSNR at −0.1% size; the
-> 2K/4K-proxy domain measured negative and keeps the classic table).
-> Features are carried in frame `reserved[5]` at the encoder API and ride
-> the previously-reserved flags bits in the bitstream: legacy decoders
-> cleanly reject the stream (reserved-bits rule), never misread it.
-> Target-size (scaled) delivery is not filtered in this release.
->
-> **v1.9 recalibration (2026-09-21)**: the 422-family tiers moved from
-> equal-quality anchoring to ProRes-capacity defaults (same-master measured
-> ProRes bpp × 0.98 × 0.95). The former low-rate Proxy calibration is
-> preserved as the separate **Net Proxy** tier (network proxy, not a
-> ProRes-comparable tier). Corpus files land at 80–94% of the same-tier
-> ProRes file size, with the 98% cap enforced by the budget interface.
+The 12-bit path uses piecewise LOG0 encoding. The 16-bit path uses linear samples. The QP anchors are shared with still-image RAW. The ratios describe preset targets. Noise, texture and exposure affect the achieved ratio. A 16-bit sample can still incur quantization error. Retain the camera originals where exact recovery is required.
 
-### 4.2 Typical Target Bitrates (from the bpp anchoring)
+<a id="interop"></a>
 
-| Tier | 1080p25 | 2160p25 (4K) |
-| --- | ---: | ---: |
-| Topos 422 Net Proxy | ≈ 15 Mbps | ≈ 60 Mbps |
-| Topos 422 Proxy | ≈ 33 Mbps | ≈ 134 Mbps |
-| Topos 422 LT | ≈ 70 Mbps | ≈ 280 Mbps |
-| Topos 422 | ≈ 109 Mbps | ≈ 438 Mbps |
-| Topos 422 HQ | ≈ 163 Mbps | ≈ 653 Mbps |
-| Topos 4444 | ≈ 221 Mbps | ≈ 884 Mbps |
-| Topos 4444 XQ | ≈ 326 Mbps | ≈ 1304 Mbps |
-| Topos 422 LP | ≈ 42–64 Mbps (anchored, no scaling) | ≈ 168–256 Mbps |
+## 4. MOV interchange and integration
 
-### 4.3 Workflow Mapping (informative)
+MOV sample tables hold timing, sizes and offsets. `FastStart` puts the index and other metadata near the start of the file for progressive reading. A tool may list the tracks successfully while lacking a decoder for `TPIC` video samples. Test both operations.
 
-The table below maps Topos tiers to commonly known mezzanine tiers for
-orientation only.
+| Integration point | What to check |
+| --- | --- |
+| `tpcC` and frame header | Geometry, sampling, range, primaries, transfer function, matrix and pixel aspect ratio. GBR uses the identity matrix. The application performs any required color conversion |
+| `tpcD` | Optional tier and label. Net Proxy and Proxy share container tier 1. RAW uses 8. Use packet headers when labels are absent |
+| Alpha and `tpcB` | Distinguish straight from premultiplied color. A16 preserves alpha samples exactly. Bounded mode declares 8, 10 or 12 bits. Optional `tpcB` records budget results |
+| Audio and timecode | Up to 16 LPCM or AAC tracks and a `tmcd` timecode track. The host supplies audio packets |
+| Damage | `TC_WARN_CONCEALED` means a picture was delivered with error concealment. Preview may continue with a warning. For master QC, record affected frames and investigate the source |
 
-| Topos tier | Comparable tier | Bitstream relationship |
-| --- | --- | --- |
-| Topos 422 Proxy | low-rate 4:2:2 offline tier | low-rate preset of the 422 profile |
-| Topos 422 LT | light 4:2:2 intermediate tier | preset of the 422 profile |
-| Topos 422 | standard 4:2:2 tier | preset of the 422 profile (family default) |
-| Topos 422 HQ | high-rate 4:2:2 mastering tier | high-rate preset; may cross to 444/GBR formats |
-| Topos 4444 | 4:4:4 compositing tier with alpha | independent 4:4:4 profile + alpha |
-| Topos 4444 XQ | highest-rate 12-bit 4:4:4 tier | independent 12-bit 4:4:4 profile |
-| Topos 422 LP | — (size band ≈ the 4:2:2 light intermediate tier) | inter-frame micro-GOP (IP-2), not an intra preset |
+Check **core ABI 2** with `tc_abi_version()`. Use `tc_query_support` for the profile, pixel format, bit depth and alpha combination, then `tc_frame_config_validate` for the complete configuration. Libraries with the same ABI may differ in optional functions. Verify required symbols and decode a sample with the intended feature flags on the receiving system.
 
-> This mapping describes positioning and intended use only; it is not a
-> bitrate-equivalence claim. The reference frame rates differ between the
-> two families (the Topos reference frame is 1080p25), although the mid-range
-> data rates of corresponding tiers are close.
+<a id="example"></a>
 
-### 4.4 Bitstream Format Evolution
+## 5. Create and verify a MOV
 
-| Version | Frame-header minor | New capability |
-| --- | --- | --- |
-| v1.0 | 0 | YUV 4:2:2 10-bit (profile 3) |
-| v1.2 | 1 | 12-bit enumeration extension |
-| v1.3 | 2 | YUV 4:4:4 enumeration extension |
-| v1.4 | 3 | GBR 4:4:4 enumeration extension; profiles 5/6 activated |
-| v1.5 | — | qp domain extended to 0–95 (intra tier anchors re-anchored, ADR-C031/C043) |
-| V7-R3 | (entropy carrier em 8) | inter-frame micro-GOP carrier (LP tier; frame-header profile stays 3; ADR-C047/C048) |
-
-All extensions are backward compatible: decoders negotiate from the
-self-describing frame header, and older files remain readable.
-
-### 4.5 Naming Rules (product tier identification guide)
-
-All output-specification surfaces (export panels / Quick Export / CLI /
-probe display / container metadata labels) derive from a **single tier
-registry** (N-7); every entry point shows identical tier names. Naming
-convention:
-
-| Rule | Content | Example |
-| --- | --- | --- |
-| N-1 Family prefix | video line `Topos` (capitalized, MOV container); image line `toos` (lowercase, `.toos` files) | `Topos 422 HQ` / `toos High 12bit` |
-| N-2 Video intra tiers | `Topos 422 <suffix>` / `Topos 4444 <suffix>`: Proxy / LT / (default, no suffix) / HQ / 4444 / 4444 XQ / LP | `Topos 422 LT`, `Topos 4444 XQ`, `Topos 422 LP` |
-| N-3 RAW tiers (spec name) | `Topos RAW <bd>-bit <N>:1`: bit depth always carries `-bit`, ratio always carries `:1`, N ∈ {2,4,6,8,12,16}; mode ≡ bit depth (12-bit = log production, 16-bit = linear archival; Log/Linear never enters tier names); video/image share one 12-tier table and qp anchors | `Topos RAW 12-bit 4:1` |
-| N-4 Image integer tiers | `toos <Quality> <bd>bit`, Quality ∈ {Low, Medium, High, Ultra} (image line only; see image whitepaper §5.1) | `toos High 12bit` |
-| N-5 Image float tiers | `toos <Quality> <bd>bit float` (HALF domain; a future 32-bit tier only swaps the number) | `toos Ultra 16bit float` |
-| N-6 Image RAW display name (TMET) | `toos RAW <bd>bit <N>:1` — lowercase image family, no hyphen in bit depth; spec-level docs always use the N-3 hyphenated form | `toos RAW 12bit 4:1` |
-| N-7 Single registry | every output-spec surface derives from one tier registry, identical names at every entry point (opening paragraph) | — |
-| N-8 Words tier names never carry | Log/Linear, lossless, experimental and similar positioning words live in prose and docs only, never in tier names | — |
-
-Identification guide: the **family prefix** selects the product line
-(`Topos` = MOV video / `toos` = `.toos` image files); **bit-depth and ratio
-words** select the capability domain (`422` = 4:2:2 chroma subsampling,
-`4444`/`444` = 4:4:4 full chroma, `RAW <N>:1` = compressed camera-RAW CFA
-tier); the **suffix** (Proxy/LT/HQ/XQ/LP or Low..Ultra) selects the quality
-tier. RAW ratios (N:1) are CQ positioning labels — size floats with content
-and no exact ratio is promised. Video RAW tiers (`Topos RAW 12-bit 2:1` …
-`16-bit 16:1`, container tier 8) land with the video RAW productization
-(ADR-C058), using the same spec vocabulary as this section.
-
-### 4.6 Video RAW Tier (TRAW, active in v1.9)
-
-Video RAW is a **bit-depth × ratio parameterized tier family** on a single
-tier (container tier id 8): the payload is the Bayer CFA 4 phase planes
-(R/Gr/Gb/B, each ceil(W/2)×ceil(H/2), uint16 full scale), encoded
-all-intra, with the quantization matrix frozen flat (qm0), full range,
-matrix=0 identity, and primaries placeholder 1 (real color semantics are
-carried by the application-side RAW parameters/debayer; no camera-native
-enum is invented in the shared bitstream domain).
-
-| Spec name | Bit depth | Transfer (frozen pair) | Ratio label | qp anchors (12 tiers shared with the image line) | Carrier |
-| --- | --- | --- | --- | --- | --- |
-| Topos RAW 12-bit 2:1 … 16:1 | 12 | PWL-log12 (LOG0, code 20) | 2/4/6/8/12/16:1 | 45/59/64/66/68/70 | V1 minor 5 extension; rANS (V7-R2, default) or V1 entropy |
-| Topos RAW 16-bit 2:1 … 16:1 | 16 | Linear (code 8) | same | 51/72/76/78/80/82 | V1 minor 6 extension; bd≥13 requires wide-domain entropy (rANS mandatory) |
-
-> ¹ The ratio (N:1) is a CQ positioning label: nominal anchors are derived
-> from per-frame 1080p size (16-bit container nominal 12.44 MB/frame ÷ N);
-> actual size floats with content redundancy and is not a ratio promise.
-> ² TRAW and alpha are mutually exclusive (no-alpha); color metadata is
-> frozen (caller tags never enter the bitstream). RAW→RAW direct-out
-> semantics (R2): CFA phase planes reach the encoder untouched — any
-> pixel-level processing (debayer/grading/geometry) lives outside the
-> direct lane, keeping the deliverable in the same domain as the source
-> bit-for-bit.
-
-## 5. Color and Alpha
-
-- **Color metadata travels with the stream**: primaries / transfer /
-  matrix / range are written into the frame header (BT.709, BT.2020, PQ,
-  HLG, DCI-P3 and more) and into the `tpcC`-derived container metadata; the
-  application layer can map SMPTE ST 2086 mastering display and
-  MaxCLL/MaxFALL into the container.
-- **GBR pass-through**: the 4444 / 4444 XQ tiers support GBR 4:4:4
-  (matrix=0), so RGB compositing sources avoid a YUV round trip.
-- **Alpha**: optional on every tier; the default approximation mode (mode 2)
-  runs at 12-bit internal fidelity, and measured bitrate share is virtually
-  identical to the lossless mode. The encoder runs a closed-loop *alpha
-  budget*: the alpha stream share is steered toward the tier-declared budget
-  ratio, converging automatically with reported statistics on overrun.
-
-## 6. Container and Interoperability
-
-- **MOV-derived container (.mov)**: self-contained mux/demux with zero I/O
-  dependencies (I/O is driven by user callbacks); **FastStart** places
-  metadata ahead of media for instant network playback; the sample index is
-  O(1), so random access performs identically to sequential reads.
-- **FFmpeg ecosystem**: the bundled patch registers a `libtopos` decoder with
-  libavcodec (linking `libtopos_codec`), letting FFmpeg/ffplay decode Topos
-  .mov files directly; build script in `packaging/ffmpeg/` (release repo).
-- **Capability manifest**: `docs/capability_manifest.json` declares every tier,
-  format, and version in machine-readable form for runtime validation by
-  integrators (cross-pinned against the native query API).
-- **Audio track (v1.1)**: optional single audio track (lossless lpcm /
-  AAC delivery, 2.0/5.1/7.1); encoding lives in the application layer
-  (native stores packets only). Playback caches and proxies remain
-  video-only (ADR-C051 boundary).
-- **Audio edit list + re-import (v1.4)**: the AAC track carries a minimal
-  single-entry `edts/elst` whose media_time equals the encoder-reported
-  priming, so decoders trim the encoder lead-in and A/V lands sample-exact
-  (ADR-C052; elst is audio-trak-only — the video track keeps its
-  no-gap pts contract). An exported Topos file re-imported into the
-  timeline IS the master: playback reads its own audio track via the
-  generic MOV demux path; render caches and proxies stay video-only
-  (ADR-C008 as revised).
-- **Timecode track (v1.5)**: professional-interchange start timecode —
-  a trailing `tmcd` track (one 4-byte big-endian start-frame-count sample,
-  referenced from the video track via `tref`) with QuickTime semantics
-  byte-aligned against `ffmpeg -write_tmcd` output. Drop-frame follows
-  SMPTE 12M (2 frames/minute at 30DF, 4 at 60DF); per-frame timecodes are
-  derived in the binding layer from the single sample (O(1), no per-frame
-  table). Timeline exports carry the sequence start timecode when set;
-  files without timecode stay byte-identical to v1.4 (ADR-C055).
-- **Multi-track stems (v1.6)**: up to 16 discrete audio tracks
-  (declaration order, ids 2..N+1; the timecode track stays last) with
-  per-track format and QuickTime track names (udta/©nam) — the
-  "Roles as Multitrack QuickTime" interchange shape. Mono layout joins
-  stereo/5.1/7.1; the v1.1 single-track APIs remain valid as the
-  track-0 view, and single-track files stay byte-identical (ADR-C054).
-
-## 7. Usage
-
-### 7.1 Building (no external dependencies)
+These commands use Bash on macOS or Linux. Start at the repository root with a C11 compiler, CMake and Python 3.10 or later. The example uses a virtual environment and the local build. Multi-configuration generators may place executables in a `Release` subdirectory.
 
 ```bash
-cmake -S native -B build/release -DCMAKE_BUILD_TYPE=Release
-cmake --build build/release -j
-# or build + run the full gate (Debug/ASan/UBSan/TSan/Fuzz) in one step:
-bash native/run_tests.sh
+cmake -S native -B build/release -DCMAKE_BUILD_TYPE=Release -DTOPOS_ENABLE_TESTS=ON
+cmake --build build/release --parallel
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -e '.[preview]'
+export PATH="$PWD/build/release:$PATH"
+unset TOPOS_CODEC_LIB
+cd "$(mktemp -d)" || exit 1
 ```
 
-### 7.2 C API (excerpt)
+These commands generate four frames of synthetic grain and write a FastStart MOV in a temporary directory. The CLI selects `rans2` explicitly so the example is independent of high-level preset defaults.
 
-```c
-#include "topos_codec.h"
-
-/* Capability negotiation: explicit query; unsupported combos return an error */
-tc_query_support(3, 0, 10, 2);
-
-/* Frame coding: plain mode (direct QP) or sized mode (per-frame target bytes) */
-tc_frame_encode(&cfg, planes, &packet, &stats);
-tc_frame_encode_sized(&cfg, planes, target_bytes, &packet, &stats);
-
-/* Container: mux (with alpha budget) → FastStart → random-access demux */
-tc_mux_create(...); tc_mux_add_packet(...); tc_mux_finish(...);
-tc_movie_open(path, &movie); tc_movie_packet(&movie, pts, ...);
+```bash
+topos_rawgen --width 96 --height 64 --frames 4 --kind 2 --out sample.raw
+topos_encoder_cli --width 96 --height 64 --fps 24 --qp 24 --qm 1 \
+  --entropy rans2 --faststart --input sample.raw --output sample.mov
+topos_probe_cli sample.mov --verify
+topos_decoder_cli --input sample.mov --scale 1/2 --frames 1 --report
 ```
 
-Complete compilable examples: `native/examples/encode_decode.c` (C) and
-`native/examples/topos_roundtrip.py` (Python).
+Look for `verify: 4/4`, `output=48x32` and `concealed_frames=0`. The probe checks packet structure. Decoding reconstructs the pixels. This Python example reads the first frame of the same file.
 
-### 7.3 Python Bindings (ctypes — no CPython extension, Python-version agnostic)
+```bash
+python3 - <<'PY'
+from topos_codec import ToposCodec, get_topos_tier
+from topos_codec.topos_binding import ToposMovieFile
 
-```python
-from topos_codec import ToposCodec, ToposMuxFile, ToposMovieFile
-
-codec = ToposCodec()                       # locates the library automatically
-codec.query_support(3, 0, 10, 2)           # explicit profile/format/depth/alpha
-
-mux = ToposMuxFile(codec, "out.mov", codec.movie_config(width=1920, height=1080))
-for i, planes in enumerate(frames):        # planes: compact u16 plane bytes
-    packet, stats = codec.encode_frame(fc, planes)
-    mux.add_packet(packet, i * 1000, 1000)
-mux.finish(); mux.close()
-
-movie = ToposMovieFile(codec, "out.mov")
-frame = codec.decode(movie.packet(0))      # O(1) random access
+codec = ToposCodec()
+tier = get_topos_tier("standard")
+assert codec.query_support(tier.native_profile, 0, 10, 0) == 0
+movie = ToposMovieFile(codec, "sample.mov")
+try:
+    frame = codec.decode(movie.packet(0))
+    assert movie.info().sample_count == 4
+    assert frame.info.concealed_slices == 0
+    print(frame.info.visible_width, frame.info.visible_height)
+finally:
+    movie.close()
+PY
 ```
 
-Library resolution order: explicit path / `TOPOS_CODEC_LIB` environment
-variable → the package's own `lib/` directory → repository build directories.
-Drop the dylib/so/dll into `python/topos_codec/lib/` of the release tree for
-configuration-free use; `pip install ./python` exposes the `topos_codec`
-package.
+The [C program](../native/examples/encode_decode.c) and [Python program](../native/examples/topos_roundtrip.py) demonstrate encoding, muxing, reopening and decoding. The Python program also checks alpha error.
 
-### 7.4 CLI Tools
+<a id="measure"></a>
 
-| Tool | Purpose |
-| --- | --- |
-| `topos_encoder_cli` / `topos_decoder_cli` | command-line encode / decode |
-| `topos_probe_cli` | bitstream / container probing |
-| `topos_inspect` | packet-level diagnostics (ships with the library) |
-| `topos_quality` | quality / bitrate / speed measurement and QM tuning (`perf quick` one-shot benchmark) |
+## 6. What quantization does to grain
 
-### 7.5 High-Level Encoder Wrapper
+This controlled run used the native Release build on macOS x86_64. The input was 12 frames of 640 × 360 synthetic grain at 24 fps in 10-bit YUV 4:2:2. Only QP varied. QM1, rANS2 and FastStart stayed fixed. Sizes include the MOV container. Luma PSNR uses a peak of 1023 and mean squared error pooled over all luma samples before conversion to dB.
 
-`topos_encoder.ToposVideoEncoder` (bundled with the release) provides an
-application-grade closed loop: tier → bpp → frame-level sized rate control,
-alpha budget closure, atomic temp-file publication, slice threading policy,
-and color metadata (SDR/HDR10/HLG/DCI-P3) writing.
+| QP | MOV bytes | Luma PSNR |
+| --- | --- | --- |
+| 48 | 3,163,046 | 64.79 dB |
+| 60 | 943,012 | 51.82 dB |
+| 72 | 64,772 | 48.81 dB |
 
-## 8. Performance
+Raising QP from 60 to 72 sharply reduced size and cost about 3 dB of luma PSNR. That metric alone cannot describe moving grain, chroma edges or alpha quality. Repeat the comparison with shadows, fine titles, fast motion and multiple generations from your own project.
 
-Measured on one machine (Apple-M1-Pro-class 8-core, release build `-O3`, p50;
-full data and protocol in `docs/bench_*_2026-08-31.md`).
+<details>
+<summary>Reproduce the experiment in the shell and directory from section 5</summary>
 
-**Decoding** (full product path: container read + decode + plane assembly,
-8 threads):
+```bash
+topos_rawgen --width 640 --height 360 --frames 12 --kind 2 --out grain.raw
+for q in 48 60 72; do
+  topos_encoder_cli --width 640 --height 360 --fps 24 --qp "$q" --qm 1 \
+    --entropy rans2 --faststart --input grain.raw --output "grain-$q.mov"
+  topos_decoder_cli --input "grain-$q.mov" --output "out-$q.raw"
+done
+```
 
-| Resolution | Per frame | Throughput |
-| --- | ---: | ---: |
-| 1080p | 4.93 ms | ≈ 203 fps |
-| 4K (3840×2160) | 13.40 ms | ≈ 75 fps |
+```bash
+python3 - <<'PY'
+from pathlib import Path
+import numpy as np
 
-All-intra + O(1) index: random access matches sequential read performance;
-4→8 thread scaling gains −36% at 4K.
+def luma(path):
+    frames = np.fromfile(path, dtype="<u2").reshape(12, 2, 360, 640)
+    return frames[:, 0].astype(np.float64)
 
-**Encoding** (qp20; plain = direct QP, sized = per-frame target rate control
-including the exact QP search, ≈ 5 probes on average):
+original = luma("grain.raw")
+for qp in (48, 60, 72):
+    mse = np.mean((luma(f"out-{qp}.raw") - original) ** 2)
+    psnr = 10 * np.log10(1023 ** 2 / mse)
+    print(qp, Path(f"grain-{qp}.mov").stat().st_size, f"{psnr:.2f}")
+PY
+```
 
-| Configuration | plain | sized (rate-controlled) |
-| --- | ---: | ---: |
-| 1080p | 26.4 ms/frame (≈ 38 fps) | 50.2 ms/frame (≈ 20 fps) |
-| 4K | 90.2 ms/frame (≈ 11 fps) | 180.4 ms/frame (≈ 5.5 fps) |
+</details>
 
-Same-machine comparison against FFmpeg's software ProRes/DNxHR encoders
-(equal-visual-quality protocol): Topos encodes roughly **1.4–3.4×** faster,
-with frame-deterministic, reproducible rate control. The cumulative SIMD
-optimization trajectory: 1080p plain 2.58×, sized 4.10× (see
-`docs/bench_topos_encode_2026-08-31.md`).
+### Reading historical speed measurements
 
-> Absolute numbers vary with CPU and memory subsystem; re-measure on your
-> target hardware with the bundled `topos_quality perf quick`.
+The [decode report](../docs/bench_topos_decode_2026-08-31.md) gives sequential **means** of 4.93 and 13.40 ms/frame at 1080p and UHD, including packet reads, decoding and Python assembly. The [encode report](../docs/bench_topos_encode_2026-08-31.md) used synthetic grain, QP 20, QM1 and 12 iterations. The **medians** were 26.4 and 90.2 ms/frame for fixed QP and 50.2 and 180.4 ms/frame for target bytes. The two measurements used different paths on 2026-08-31. Adding them would misrepresent current round-trip latency.
 
-## 9. Quality Assurance
+Run `topos_quality perf quick` on the target hardware. Record the build options, CPU, worker count and input. For playback, check p95, worst case and first-frame latency after a seek. At 25 fps, storage, color conversion and display share the same 40 ms frame budget with decoding.
 
-Engineering gates are tied to format freezes:
+## Specifications and validation
 
-- **Unit tests**: 31 native test suites (ABI/bitstream/transform/quant/
-  container/robustness/OOM/stress);
-- **Golden consistency**: 7 frozen vector groups (1,380 transform vectors,
-  56 bitstream vectors, full encode chain, dual-frozen container, profile
-  matrix, VLC extensions) — any silent drift fails the gate immediately;
-- **Fuzzing**: 5 entry points (primitives/bitstream/codec/mov/encode) +
-  deterministic replay drivers + seed-corpus self-checks;
-- **ABI pinning**: public symbol manifest gate (`public_symbols_v1.txt`) with
-  a C++ compatibility test;
-- **Three-platform CI matrix**: Linux (GCC) / macOS (universal) /
-  Windows (MSVC required + MinGW).
-
-## 10. Licensing
-
-Topos Video Codec is released under the **Apache License 2.0** (see
-`LICENSE`). Apache-2.0 was chosen for its explicit **patent grant**: for
-codec technology, the mutual patent license and termination protections
-matter greatly, and they are absent from MIT/BSD, while commercial use stays
-unrestricted and GPLv3 remains one-way compatible.
-
-**Trademarks.** Apple, ProRes and QuickTime are trademarks of Apple Inc.,
-registered in the U.S. and other countries. DNxHR is a trademark of Avid
-Technology, Inc. DaVinci Resolve is a trademark of Blackmagic Design Pty
-Ltd. These names appear in this documentation solely to identify and compare
-the respective technologies (nominative use) and imply no affiliation,
-sponsorship, or endorsement.
-
-## 11. Specification Index
-
-| Document | Contents |
-| --- | --- |
-| `docs/bitstream_spec_v1.md` / `docs/bitstream_spec_v2.md` | bitstream specifications (V1 Rice / V2 canonical VLC) |
-| `docs/container_spec_v1.md` | MOV-derived container specification |
-| `docs/SDK.md` | integration guide for standalone integrators |
-| `docs/capability_manifest.json` | machine-readable capability manifest |
-| `docs/ADR-INDEX.md` (ADR-C001…C028) | all architecture decision records |
-| `docs/benchmark_protocol.md` | performance measurement protocol |
+[SDK guide](../docs/SDK.md) · [C header](../native/include/topos_codec.h) · [MOV specification](../docs/container_spec_v1.md) · [Bitstream basics](../docs/bitstream_spec_v1.md) · [Benchmark protocol](../docs/benchmark_protocol.md) · [Conformance tests](../native/tests/conformance/) · [Exported API](../native/tests/abi/public_symbols_v1.txt)
 
 ---
 
-*Topos Video Codec · Copyright (c) 2026 Topos Color project authors · Apache License 2.0*
+Copyright © 2026 Topos Color project authors · [Apache License 2.0](../LICENSE) · [NOTICE](../NOTICE)

@@ -63,7 +63,8 @@ static int32_t tc_color_rans2_decode_core(const topos_frame_header* fh,
                                           const uint8_t* payload, size_t payload_size,
                                           tc_color_block_sink_fn sink, void* ctx,
                                           uint64_t* symbol_hash,
-                                          tc_scan_dc_ctx* dc);
+                                          tc_scan_dc_ctx* dc,
+                                          tc_color_store_ctx* store);
 
 typedef struct rans_arr_sink_ctx { int32_t* q_out; } rans_arr_sink_ctx;
 
@@ -227,7 +228,7 @@ int32_t tc_color_slice_decode(const topos_frame_header* fh, const topos_slice_he
         rans_arr_sink_ctx actx = { q_out };
         int32_t rc = tc_color_rans2_decode_core(fh, sh, payload, payload_size,
                                                 q_out != NULL ? rans_arr_sink : NULL,
-                                                &actx, symbol_hash, &dc);
+                                                &actx, symbol_hash, &dc, NULL);
         tc_free(dc.prev_row); tc_free(dc.row);
         return rc;
     }
@@ -518,7 +519,7 @@ static int32_t tc_color_rans_decode_core(const topos_frame_header* fh,
                     return TC_ERR_MALFORMED;
                 }
                 const uint32_t natural = kTcZigzag[idx];
-                blk[natural] = tc_rice_unmap_signed(m);
+                blk[natural] = tc_rice_unmap_signed_inline(m);
                 rowmask |= 1u << (natural >> 3);
                 pos = (uint32_t)idx + 1u;
             }
@@ -556,7 +557,8 @@ static int32_t tc_color_rans2_decode_core(const topos_frame_header* fh,
                                           const uint8_t* payload, size_t payload_size,
                                           tc_color_block_sink_fn sink, void* ctx,
                                           uint64_t* symbol_hash,
-                                          tc_scan_dc_ctx* dc)
+                                          tc_scan_dc_ctx* dc,
+                                          tc_color_store_ctx* store)
 {
     /* 最小前缀 = flags + 全 order-0 表（29+64+28）+ 终态 4B = 126 */
     if (payload_size < 1u + TC_RANS_TABLE_BYTES + TC_RANS_STATE_BYTES) {
@@ -608,22 +610,34 @@ static int32_t tc_color_rans2_decode_core(const topos_frame_header* fh,
     }
 
     /* LUT 一块堆分配：[0..dc_ctx_n) dc / [dc_ctx_n] run / 之后 lvl */
+    _Static_assert(sizeof(tc_rans2_level_lut) == sizeof(tc_rans_lut),
+                   "each rANS2 level table must fit one LUT slot");
     const uint32_t lut_n = dc_ctx_n + 1u + lvl_ctx_n;
-    tc_rans_lut* luts = (tc_rans_lut*)tc_alloc((size_t)lut_n * sizeof(tc_rans_lut));
+    /* Context decoders can reuse bounded storage. Rebuild every table from
+     * this slice's validated model, including after errors or model changes. */
+    tc_rans_lut** slot = store ? store->rans_slot : NULL;
+    tc_rans_lut* luts = slot ? *slot : NULL;
+    if (!luts) {
+        const uint32_t count = slot ? TC_RANS2_DC_CTX + 1u + TC_RANS2_PREV_CTX : lut_n;
+        luts = tc_alloc((size_t)count * sizeof(*luts));
+        if (slot) { *slot = luts; }
+    }
     if (luts == NULL) {
         tc_set_error(TC_ERR_OUT_OF_MEMORY, "rans2 luts");
         return TC_ERR_OUT_OF_MEMORY;
     }
     tc_rans_lut* dc_luts = luts;
     tc_rans_lut* run_lut = luts + dc_ctx_n;
-    tc_rans_lut* lvl_luts = luts + dc_ctx_n + 1u;
+    tc_rans2_level_lut* lvl_luts = (tc_rans2_level_lut*)(luts + dc_ctx_n + 1u);
     for (uint32_t c = 0u; c < dc_ctx_n; ++c) { tc_rans_lut_build(&dc_luts[c], &dc_m[c]); }
     tc_rans_lut_build(run_lut, &run_m);
-    for (uint32_t c = 0u; c < lvl_ctx_n; ++c) { tc_rans_lut_build(&lvl_luts[c], &lvl_m[c]); }
+    for (uint32_t c = 0u; c < lvl_ctx_n; ++c) {
+        tc_rans2_level_lut_build(&lvl_luts[c], &lvl_m[c]);
+    }
 
     tc_rans_dec dec;
     int32_t rc = tc_rans_dec_init(&dec, payload + prefix, payload_size - prefix);
-    if (rc != TC_OK) { tc_free(luts); return rc; }
+    if (rc != TC_OK) { goto done; }
 
     const uint32_t cols = fh->plane_block_cols[sh->plane];
     const uint32_t band = sh->block_h;
@@ -631,20 +645,21 @@ static int32_t tc_color_rans2_decode_core(const topos_frame_header* fh,
     memset(dc->row, 0, (size_t)cols * sizeof(int32_t));
     uint64_t hash = 0;
     const int want_hash = symbol_hash != NULL;
-    int32_t blk[64];
-    uint32_t prev_dc_cat = 0u;
-    int first_block = 1;
+    int32_t ac_block[64];
+    /* Immediate EOB reuses the zero AC coefficients across blocks. */
+    int32_t dc_block[64] = {0};
+    const uint32_t coefficient_limit = store != NULL && store->coefficient_limit != 0u
+        ? store->coefficient_limit : 63u;
+    const tc_single_ac_store_fn single_ac = store != NULL && store->scaled == 0u
+        && store->max <= 4095u
+        ? tc_simd_resolve_single_ac_store(store->dinv) : NULL;
+    const uint32_t eob_start = run_m.cum[63];
+    const uint32_t eob_freq = run_m.freq[63];
+    uint32_t dc_ctx = 0u;
     for (uint32_t by = 0u; by < band; ++by) {
         for (uint32_t bx = 0u; bx < cols; ++bx) {
-            memset(blk, 0, sizeof(blk));
-            const uint32_t dctx_d = first_block != 0
-                ? 0u : tc_rans2_dc_ctx(prev_dc_cat, 1);
-            const tc_rans_model* dmv = dc_model == TC_RANS2_DC_PREV
-                ? &dc_m[dctx_d] : &dc_m[0];
-            const tc_rans_lut* dlv = dc_model == TC_RANS2_DC_PREV
-                ? &dc_luts[dctx_d] : &dc_luts[0];
             uint32_t cat = 0u;
-            rc = tc_rans_get_lut(&dec, dlv, dmv, &cat);
+            rc = tc_rans_get_lut(&dec, &dc_luts[dc_ctx], &dc_m[dc_ctx], &cat);
             if (rc != TC_OK) { goto done; }
             uint32_t m = 0u;
             rc = tc_rans_get_suffix(&dec, cat, &m);
@@ -657,20 +672,40 @@ static int32_t tc_color_rans2_decode_core(const topos_frame_header* fh,
             const int32_t pred = tc_dc_predict(bx != 0u,
                                                bx != 0u ? dc->row[bx - 1u] : 0,
                                                by != 0u, dc->prev_row[bx]);
-            rc = tc_dc_reconstruct_checked_bd(pred, m, fh->bit_depth, &blk[0]);
+            int32_t dc_value = 0;
+            rc = tc_dc_reconstruct_checked_bd(pred, m, fh->bit_depth, &dc_value);
             if (rc != TC_OK) { goto done; }
-            prev_dc_cat = cat;
-            first_block = 0;
+            dc_ctx = dc_model == TC_RANS2_DC_PREV ? tc_rans2_dc_ctx(cat, 1) : 0u;
+
+            /* EOB is the last RUN symbol. Its upper interval identifies an
+             * immediate EOB directly, including the empty interval at 4096. */
+            const uint32_t run_slot = dec.x & (TC_RANS_SCALE_TOTAL - 1u);
+            if (store != NULL && !want_hash && run_slot >= eob_start) {
+                rc = tc_rans_advance(&dec, eob_freq, run_slot - eob_start);
+                if (rc != TC_OK) { goto done; }
+                dc->row[bx] = dc_value;
+                dc_block[0] = dc_value;
+                rc = tc_color_store_block_xy(store, by * cols + bx, bx,
+                                             store->block_y0 + by, dc_block, 0u);
+                if (rc != TC_OK) { goto done; }
+                continue;
+            }
 
             uint32_t rowmask = 1u;
             uint32_t pos = 1u;
             uint32_t prev_cat = 0u;
             int has_prev = 0;
-            for (;;) {
-                uint32_t run_sym = 0u;
-                rc = tc_rans_get_lut(&dec, run_lut, &run_m, &run_sym);
-                if (rc != TC_OK) { goto done; }
-                if (run_sym == 63u) { break; } /* EOB */
+            uint32_t run_sym = 0u;
+            rc = tc_rans_get_lut(&dec, run_lut, &run_m, &run_sym);
+            if (rc != TC_OK) { goto done; }
+            const uint32_t first_ac = run_sym + 1u;
+            int32_t* blk = dc_block;
+            if (run_sym != 63u && first_ac <= coefficient_limit) {
+                blk = ac_block;
+                memset(blk, 0, sizeof(ac_block));
+            }
+            blk[0] = dc_value;
+            while (run_sym != 63u) {
                 const uint64_t idx = (uint64_t)pos + (uint64_t)run_sym;
                 if (idx > 63u) {
                     tc_set_error(TC_ERR_MALFORMED, "rans2 ac index %llu > 63",
@@ -678,21 +713,13 @@ static int32_t tc_color_rans2_decode_core(const topos_frame_header* fh,
                     rc = TC_ERR_MALFORMED;
                     goto done;
                 }
-                const tc_rans_model* lmv;
-                const tc_rans_lut* llv;
+                uint32_t level_ctx = 0u;
                 if (lvl_model == TC_RANS2_LVL_POS) {
-                    const uint32_t c = tc_rans2_pos_ctx((uint32_t)idx);
-                    lmv = &lvl_m[c];
-                    llv = &lvl_luts[c];
+                    level_ctx = tc_rans2_pos_ctx((uint32_t)idx);
                 } else if (lvl_model == TC_RANS2_LVL_PREV) {
-                    const uint32_t c = tc_rans2_prevlvl_ctx(prev_cat, has_prev);
-                    lmv = &lvl_m[c];
-                    llv = &lvl_luts[c];
-                } else {
-                    lmv = &lvl_m[0];
-                    llv = &lvl_luts[0];
+                    level_ctx = tc_rans2_prevlvl_ctx(prev_cat, has_prev);
                 }
-                rc = tc_rans_get_lut(&dec, llv, lmv, &cat);
+                rc = tc_rans2_get_level(&dec, &lvl_luts[level_ctx], &cat);
                 if (rc != TC_OK) { goto done; }
                 rc = tc_rans_get_suffix(&dec, cat, &m);
                 if (rc != TC_OK) { goto done; }
@@ -702,12 +729,18 @@ static int32_t tc_color_rans2_decode_core(const topos_frame_header* fh,
                     rc = TC_ERR_MALFORMED;
                     goto done;
                 }
-                const uint32_t natural = kTcZigzag[idx];
-                blk[natural] = tc_rice_unmap_signed(m);
-                rowmask |= 1u << (natural >> 3);
+                /* Entropy state and context still consume every symbol. Only
+                 * coefficients used by reconstruction need to be materialized. */
+                if (idx <= coefficient_limit) {
+                    const uint32_t natural = kTcZigzag[idx];
+                    blk[natural] = tc_rice_unmap_signed_inline(m);
+                    rowmask |= 1u << (natural >> 3);
+                }
                 prev_cat = cat;
                 has_prev = 1;
                 pos = (uint32_t)idx + 1u;
+                rc = tc_rans_get_lut(&dec, run_lut, &run_m, &run_sym);
+                if (rc != TC_OK) { goto done; }
             }
             if (want_hash) {
                 for (uint32_t i = 0u; i < 64u; ++i) {
@@ -715,8 +748,26 @@ static int32_t tc_color_rans2_decode_core(const topos_frame_header* fh,
                 }
             }
             dc->row[bx] = blk[0];
-            if (sink != NULL) {
-                rc = sink(ctx, by * cols + bx, blk, rowmask);
+            /* Row zero also contains AC coefficients. The reused DC block
+             * has no AC coefficients within the selected frequency limit. */
+            if (store != NULL) {
+                const uint32_t y = store->block_y0 + by;
+                /* pos advances strictly. Equality here means only one AC
+                 * was read, even when its explicitly coded level is zero. */
+                if (single_ac != NULL && rowmask != 1u && pos == first_ac + 1u &&
+                    bx * 8u + 8u <= store->vis_w && y * 8u + 8u <= store->vis_h) {
+                    const uint32_t natural = kTcZigzag[first_ac];
+                    uint16_t* dst = store->dst + (size_t)(y * 8u) * store->stride + bx * 8u;
+                    single_ac(store->qctx, dc_value, natural, blk[natural], dst,
+                              store->stride, (int32_t)store->mid, (uint16_t)store->max);
+                    continue;
+                }
+                rc = tc_color_store_block_xy(store, by * cols + bx, bx,
+                                             y, blk,
+                                             blk == dc_block ? 0u : rowmask);
+                if (rc != TC_OK) { goto done; }
+            } else if (sink != NULL) {
+                rc = sink(ctx, by * cols + bx, blk, has_prev ? rowmask : 0u);
                 if (rc != TC_OK) { goto done; }
             }
         }
@@ -731,7 +782,7 @@ static int32_t tc_color_rans2_decode_core(const topos_frame_header* fh,
     if (symbol_hash != NULL) { *symbol_hash = hash; }
     rc = TC_OK;
 done:
-    tc_free(luts);
+    if (!slot) { tc_free(luts); }
     return rc;
 }
 
@@ -892,7 +943,7 @@ int32_t tc_color_rans2_decode_sparse(const topos_frame_header* fh,
                     goto done;
                 }
                 const uint32_t natural = kTcZigzag[idx];
-                em->pairs[em->cnt++] = ((uint64_t)(int64_t)tc_rice_unmap_signed(m) << 6)
+                em->pairs[em->cnt++] = ((uint64_t)(int64_t)tc_rice_unmap_signed_inline(m) << 6)
                                     | (uint64_t)natural;
                 prev_cat = cat;
                 has_prev = 1;
@@ -978,7 +1029,7 @@ int32_t tc_color_slice_decode_stream(const topos_frame_header* fh, const topos_s
             return TC_ERR_OUT_OF_MEMORY;
         }
         int32_t rc = tc_color_rans2_decode_core(fh, sh, payload, payload_size,
-                                                sink, ctx, symbol_hash, &dc);
+                                                sink, ctx, symbol_hash, &dc, NULL);
         tc_free(dc.prev_row); tc_free(dc.row);
         return rc;
     }
@@ -1014,7 +1065,7 @@ int32_t tc_color_slice_decode_stream_scratch(const topos_frame_header* fh,
     }
     if (tc_slice_use_rans2(fh)) {
         return tc_color_rans2_decode_core(fh, sh, payload, payload_size, sink, ctx,
-                                          symbol_hash, dc);
+                                          symbol_hash, dc, NULL);
     }
     return tc_color_scan_decode_scratch(fh, sh, payload, payload_size, sink, ctx,
                                         symbol_hash, dc);
@@ -1051,9 +1102,15 @@ int32_t tc_color_slice_decode_to_plane(const topos_frame_header* fh,
                                          tc_c1_store_sink, &c, NULL, dc);
     }
     if (tc_slice_use_rans2(fh)) {
+        if (store->stats == NULL) {
+            /* The scanner already has block coordinates. Avoid the generic
+             * sink's indirect call and its division to recover those coordinates. */
+            return tc_color_rans2_decode_core(fh, sh, payload, payload_size,
+                                              NULL, NULL, NULL, dc, store);
+        }
         tc_c1_store_sink_ctx c = { store };
         return tc_color_rans2_decode_core(fh, sh, payload, payload_size,
-                                          tc_c1_store_sink, &c, NULL, dc);
+                                          tc_c1_store_sink, &c, NULL, dc, NULL);
     }
     return tc_color_scan_to_plane(fh, sh, payload, payload_size, dc, store);
 }
@@ -1061,6 +1118,7 @@ int32_t tc_color_slice_decode_to_plane(const topos_frame_header* fh,
 int32_t tc_alpha_slice_encode(const topos_frame_header* fh, const topos_slice_header* sh,
                               const int32_t* residuals, size_t residual_count, tc_bitwriter* bw)
 {
+    if (sh->k3 != 0u) { return TC_ERR_UNSUPPORTED_PROFILE; } /* Rice only */
     size_t expect = (size_t)fh->plane_coded_w[3] * ((size_t)sh->block_h * 8u);
     if (residual_count != expect) {
         tc_set_error(TC_ERR_INVALID_ARGUMENT, "alpha residual count %zu != band pixels %zu",
@@ -1075,6 +1133,7 @@ int32_t tc_alpha_slice_decode(const topos_frame_header* fh, const topos_slice_he
                               int32_t* residuals_out, size_t residual_count,
                               uint64_t* symbol_hash)
 {
+    if (sh->k3 != 0u) { return TC_ERR_UNSUPPORTED_PROFILE; } /* Rice only */
     size_t expect = (size_t)fh->plane_coded_w[3] * ((size_t)sh->block_h * 8u);
     if (residual_count != 0u && residual_count != expect) {
         tc_set_error(TC_ERR_INVALID_ARGUMENT, "alpha residual count %zu != band pixels %zu",
@@ -1107,6 +1166,7 @@ int32_t tc_alpha_slice_decode_stream(const topos_frame_header* fh, const topos_s
                                      tc_alpha_pair_sink2_fn sink, void* ctx,
                                      uint64_t* symbol_hash)
 {
+    if (sh->k3 != 0u) { return TC_ERR_UNSUPPORTED_PROFILE; } /* Rice only */
     if (sink == NULL) {
         tc_set_error(TC_ERR_INVALID_ARGUMENT, "alpha stream sink == NULL");
         return TC_ERR_INVALID_ARGUMENT;

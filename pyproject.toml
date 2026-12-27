@@ -18,6 +18,10 @@ classifiers = [
     "Topic :: Multimedia :: Video :: Codecs",
 ]
 
+[project.optional-dependencies]
+preview = ["opencv-python-headless>=4.5"]
+dev = ["pytest>=7", "psutil", "av", "opencv-python-headless>=4.5", "wheel", "setuptools>=77"]
+
 [tool.setuptools]
 packages = ["topos_codec"]
 package-dir = {"" = "python"}

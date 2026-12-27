@@ -102,6 +102,8 @@ def test_codec_capabilities_are_truthful(codec: ToposCodec) -> None:
     assert caps.host_visible_gpu_surface
     assert not caps.v7a_band_decode  # V 代际收纳 2026-09-13：V7-A 归档，位不再广播
     assert not caps.v7b_scalable_base
+    # P6 v2.1 后续（2026-09-22）：预览关滤波请求位随能力位一并广播
+    assert caps.decode_no_deblock
 
 
 def test_decode_request_drop_alpha_flag_is_encoded(codec: ToposCodec) -> None:
@@ -112,7 +114,22 @@ def test_decode_request_drop_alpha_flag_is_encoded(codec: ToposCodec) -> None:
     )
     assert request.flags == topos_binding.TC_DECODE_FLAG_DROP_ALPHA
     with pytest.raises(ToposCodecError):
-        codec.make_decode_request(topos_binding.TC_DECODE_MODE_FULL, flags=2)
+        codec.make_decode_request(topos_binding.TC_DECODE_MODE_FULL, flags=4)
+
+
+def test_decode_request_no_deblock_flag_is_encoded(codec: ToposCodec) -> None:
+    """NO_DEBLOCK（bit1，预览跳过输出去块）：合法位 + 组合位；上位位仍拒绝。"""
+    flag = topos_binding.TC_DECODE_FLAG_NO_DEBLOCK
+    assert flag == 2
+    request = codec.make_decode_request(topos_binding.TC_DECODE_MODE_FULL, flags=flag)
+    assert request.flags == flag
+    combo = codec.make_decode_request(
+        topos_binding.TC_DECODE_MODE_FULL,
+        flags=flag | topos_binding.TC_DECODE_FLAG_DROP_ALPHA,
+    )
+    assert combo.flags == flag | topos_binding.TC_DECODE_FLAG_DROP_ALPHA
+    with pytest.raises(ToposCodecError):
+        codec.make_decode_request(topos_binding.TC_DECODE_MODE_FULL, flags=4)
 
 
 def test_null_argument_sets_last_error(codec: ToposCodec) -> None:
@@ -143,7 +160,14 @@ def test_default_load_skips_unloadable_candidate(
     bad = tmp_path / "bad.dll"
     good = tmp_path / "good.dll"
     bad.write_bytes(b"!<arch>\\n")
-    good.write_bytes(b"MZ")
+    # W01：good 候选必须是可过 PE 架构预检的最小镜像（bare "MZ" 会被
+    # not_a_pe_image 拒绝，走不到被 mock 的 CDLL）。
+    pe = bytearray(0x48)
+    pe[0:2] = b"MZ"
+    pe[0x3C:0x40] = (0x40).to_bytes(4, "little")
+    pe[0x40:0x44] = b"PE\x00\x00"
+    pe[0x44:0x46] = (0x8664).to_bytes(2, "little")
+    good.write_bytes(bytes(pe))
     monkeypatch.setattr(topos_binding, "candidate_library_paths", lambda: [bad, good])
     marker = object()
 
@@ -153,6 +177,9 @@ def test_default_load_skips_unloadable_candidate(
         return marker
 
     monkeypatch.setattr(topos_binding.ctypes, "CDLL", fake_cdll)
+    # W01：load_library 搜索现在带必选导出门槛——fake lib 需同时放行该检查
+    monkeypatch.setattr(topos_binding, "_missing_required_exports",
+                        lambda lib: [])
 
     assert topos_binding.load_library() is marker
 
@@ -340,6 +367,23 @@ def test_frame_concealment(codec: ToposCodec) -> None:
     bad2[30] ^= 0x01
     with pytest.raises(ToposCodecError):
         codec.decode(bytes(bad2))
+
+
+def test_frame_workers_are_call_local(codec: ToposCodec, monkeypatch: pytest.MonkeyPatch) -> None:
+    planes, _ = _synth_planes(128, 80, with_alpha=False)
+    cfg = _make_config(128, 80, qp_base=24, qmatrix_id=1)
+    cfg.reserved[0] = 8
+    before = codec.slice_threads()
+    reference = codec.encode_frame(cfg, planes)
+    for count in (1, 32, 0):
+        assert codec.encode_frame(cfg, planes, workers=count) == reference
+        assert codec.slice_threads() == before
+    for bad in (-1, 33):
+        with pytest.raises(ValueError, match="workers"):
+            codec.encode(cfg, planes, workers=bad)
+    monkeypatch.setattr(codec, "has_frame_workers", False)
+    assert codec.encode(cfg, planes, workers=32) == reference[0]
+    assert codec.slice_threads() == before
 
 
 def test_frame_encode_sized(codec: ToposCodec) -> None:

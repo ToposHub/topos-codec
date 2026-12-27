@@ -15,32 +15,28 @@ TPOOL_H = REPO / "native" / "src" / "common" / "tpool.h"
 BINDING = REPO / "python" / "topos_codec" / "topos_binding.py"
 
 
-def _tpool_max_threads() -> int:
+def _thread_limits() -> tuple[int, int, int]:
     text = TPOOL_H.read_text(encoding="utf-8")
-    m = re.search(r"#define\s+TC_SLICE_MAX_THREADS\s+(\d+)", text)
-    assert m, "tpool.h 缺少 TC_SLICE_MAX_THREADS 定义"
-    return int(m.group(1))
+    windows, other = re.findall(r"#define\s+TC_SLICE_MAX_THREADS\s+(\d+)", text)
+    default, = re.findall(r"#define\s+TC_SLICE_DEFAULT_MAX_THREADS\s+(\d+)", text)
+    return int(windows), int(other), int(default)
 
 
 def test_sdk_doc_matches_tpool_thread_constants() -> None:
-    """SDK.md 线程池默认/上限/env 范围必须与 TC_SLICE_MAX_THREADS 一致。"""
-    n = _tpool_max_threads()
-    sdk = SDK_MD.read_text(encoding="utf-8")
-    assert f"硬上限 {n}" in sdk, f"SDK.md 线程池硬上限与 tpool.h({n}) 不一致"
-    assert f"TOPOS_SLICE_THREADS`（1..{n}）" in sdk, \
-        "SDK.md TOPOS_SLICE_THREADS 取值范围与 tpool.h 不一致"
-    assert f"min(ncpu, {n})" in sdk, "SDK.md 线程池默认值与 tpool.h 不一致"
-    # 陈旧值直接拒绝（历史上曾写 min(4,ncpu)/上限 8）
-    assert "硬上限 8" not in sdk
-    assert "min(4, ncpu)" not in sdk
+    windows, other, default = _thread_limits()
+    for path in (SDK_MD, REPO / "native/docs/SDK.md"):
+        sdk = path.read_text(encoding="utf-8")
+        assert f"min(ncpu, {default})" in sdk
+        for platform, cap in (("Windows ", windows), ("其他平台", other)):
+            assert f"{platform}硬上限 {cap}，`TOPOS_SLICE_THREADS`（1..{cap}）" in sdk
+        assert "硬上限 8" not in sdk and "min(4, ncpu)" not in sdk
 
 
 def test_binding_docstring_matches_tpool_constants() -> None:
-    """ToposCodec.slice_threads docstring 的默认值口径须与 tpool.h 一致。"""
-    n = _tpool_max_threads()
+    windows, other, default = _thread_limits()
     text = BINDING.read_text(encoding="utf-8")
-    assert f"min(ncpu, {n})" in text, \
-        "topos_binding.slice_threads docstring 默认值与 tpool.h 不一致"
+    assert f"min(ncpu, {default})" in text
+    assert f"Windows 可设为 1..{windows}，其他平台 1..{other}" in text
 
 
 def test_sdk_no_static_stripe_claim() -> None:

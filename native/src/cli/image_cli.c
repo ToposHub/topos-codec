@@ -3,12 +3,12 @@
  * 用法：
  *   toos probe <file.toos>                        解析并打印图片描述
  *   toos verify <file.toos> [--deep]              结构+CRC 校验（--deep 含 PIXL 探测）
- *   toos decode <file.toos> -o <out.raw>          解码为 planar uint16（LE）+ .json sidecar
- *   toos encode <in.raw> -o <out.toos> [opts]     planar uint16 → .toos（原子写）
- *       --width W --height H --pixel-format 0|1|2 --bit-depth 10|12
+ *   toos decode <file.toos> -o <out.raw>          解码为 uint16 或 binary16 LE 平面 + .json sidecar
+ *   toos encode <in.raw> -o <out.toos> [opts]     uint16 或 binary16 LE 平面 → .toos（原子写）
+ *       --width W --height H [--tier ID] [--pixel-format 0|2|3] [--bit-depth 10|12|16]
  *       [--profile 3|5|6] [--alpha-mode 0|1|2] [--alpha-bit-depth 16|8|10|12]
  *       [--qp 0..95] [--chroma-qp-offset -31..31] [--qmatrix 0|1|2|3]
- *       [--slice-rows N] [--image-profile 0|1|2]
+ *       [--slice-rows N] [--image-profile 0|1|2|3|4|5]
  *       [--color-range 0|1] [--overwrite]
  *   toos benchmark <file.toos> [--iters N]        probe/validate/decode 分项计时
  *
@@ -53,6 +53,7 @@
 #include "topos_image.h"
 #include "../common/crc32.h"
 #include "image/half_map.h"
+#include "image/image_container.h"
 #include "../bitstream/frame_header.h" /* TC_TRANSFER_TRAW_LOG0 */
 
 /* —— stdio 文件 io（read） —— */
@@ -148,7 +149,13 @@ static int cmd_probe(const char* path)
            : info.idsc.image_profile == TC_IMG_PROFILE_XQ ? "Image XQ"
            : info.idsc.image_profile == TC_IMG_PROFILE_RAW ? "Image RAW"
            : info.idsc.image_profile == TC_IMG_PROFILE_HALF_FLOAT ? "Image Float (float16)"
+           : info.idsc.image_profile == TC_IMG_PROFILE_FLOAT ? "TOPOS FLOAT (companded)"
            : "reserved");
+    printf("sample_kind:     %u\n", (unsigned)info.idsc.sample_kind);
+    if (info.idsc.sample_kind == TC_IMG_SAMPLE_KIND_FLOAT) {
+        printf("float_curve:     %s\n", info.idsc.flags & TC_IMG_IDSC_FLAG_FLOAT_HIGHLIGHTS
+               ? "highlights" : "original");
+    }
     printf("size:            %u x %u\n", (unsigned)info.visible_width,
            (unsigned)info.visible_height);
     printf("planes:          %u (%s%s)\n", (unsigned)info.plane_count, channels,
@@ -237,7 +244,12 @@ static int cmd_decode(const char* path, const char* out_path)
     if (drc < 0) { free(mem); return die(drc, "decode"); }
 
     const int is_half = (info.idsc.sample_kind == TC_IMG_SAMPLE_KIND_HALF);
-    if (is_half) {
+    const int is_float = (info.idsc.sample_kind == TC_IMG_SAMPLE_KIND_FLOAT);
+    if (is_float) {
+        rc = tc_image_float_planes_to_half_ex(ptrs[0], ptrs[1], ptrs[2], (size_t)pw[0] * ph[0],
+                                              info.bit_depth, info.idsc.flags);
+        if (rc != TC_OK) { free(mem); return die(rc, "FLOAT inverse mapping"); }
+    } else if (is_half) {
         /* HALF 样本域：码值 → half 位模式（原地逆映射，spec §15）——
          * 输出字节即 float16 位平面（LE） */
         for (uint32_t p = 0; p < info.plane_count; ++p) {
@@ -261,18 +273,21 @@ static int cmd_decode(const char* path, const char* out_path)
                 "{\n  \"width\": %u,\n  \"height\": %u,\n"
                 "  \"bit_depth\": %u,\n  \"pixel_format\": %u,\n"
                 "  \"channels\": \"%s%s\",\n  \"alpha_mode\": %u,\n"
-                "  \"alpha_bit_depth\": %u,\n"
+                "  \"alpha_bit_depth\": %u,\n  \"alpha_premultiplied\": %u,\n"
                 "  \"color_range\": %u,\n  \"color_primaries\": %u,\n"
                 "  \"color_transfer\": %u,\n  \"color_matrix\": %u,\n"
+                "  \"sample_kind\": %u,\n  \"image_profile\": %u,\n"
                 "  \"sample\": \"%s\",\n"
                 "  \"concealed_slices\": %u\n}\n",
                 (unsigned)info.visible_width, (unsigned)info.visible_height,
                 (unsigned)info.bit_depth, (unsigned)info.pixel_format, ch,
                 info.has_alpha ? ",A" : "", (unsigned)info.alpha_mode,
-                (unsigned)info.alpha_bit_depth,
+                (unsigned)info.alpha_bit_depth, (unsigned)info.alpha_premultiplied,
                 (unsigned)info.idsc.color_range, (unsigned)info.idsc.color_primaries,
                 (unsigned)info.idsc.color_transfer, (unsigned)info.idsc.color_matrix,
-                is_half ? "float16 bits LE planar (half, spec §15)"
+                (unsigned)info.idsc.sample_kind, (unsigned)info.idsc.image_profile,
+                is_float ? "float16 bits LE planar (scene-linear FLOAT)"
+                : is_half ? "float16 bits LE planar (half, spec §15)"
                         : "uint16 LE planar",
                 (unsigned)out.concealed_slices);
         fclose(sj);
@@ -289,15 +304,23 @@ static void print_usage_encode(void)
 {
     fprintf(stderr,
             "usage: toos encode <in.raw> -o <out.toos> --width W --height H\n"
-            "       --pixel-format 0|1|2 --bit-depth 10|12|16\n"
+            "       [--tier ID] [--pixel-format 0|2|3] [--bit-depth 10|12|16]\n"
             "       [--profile 3|5|6] [--alpha-mode 0|1|2] [--alpha-bit-depth N]\n"
-            "       [--qp N] [--chroma-qp-offset N] [--entropy vlc|v1|rans2] [--rdo on|off] [--slice-rows N] [--image-profile 0|1|2|3|4]\n"
+            "       [--qp N] [--chroma-qp-offset N] [--entropy vlc|v1|rans2] [--rdo on|off] [--slice-rows N] [--image-profile 0|1|2|3|4|5]\n"
             "       [--color-range 0|1] [--overwrite]\n"
             "\n"
             "  RAW（pf=3，--pixel-format 3）：输入 = 4 相位平面 R/Gr/Gb/B 依次拼接，\n"
             "  每平面 (W/2)*(H/2) 个 uint16 LE（RGGB 相位下采样）。\n"
             "\n"
-            "  FLOAT（--half / --tier float-*，spec §15；v1.8 产品命名\n"
+            "  TOPOS FLOAT（image_profile 5）仅通过 --tier 选择，平面序 G,B,R[,A]。\n"
+            "  输入和 decode 输出均为场景线性 IEEE binary16 LE。--alpha-mode 1\n"
+            "  保留第四平面原始位，限有限值 [0,1]，允许 ±0。默认 straight。\n"
+            "  预乘输入另传 --alpha-premultiplied 记录关联方式，不改变颜色值。\n"
+            "  float-proxy / float-lt 使用 10 位压扩码字，float-standard /\n"
+            "  float-hq / float-xq 使用 12 位。--color-primaries 1|9|12 默认 1。\n"
+            "  不可与 --half 混用，非有限值或超出映射范围的样本拒绝写入。\n"
+            "\n"
+            "  HALF（--half / --tier float-low、medium、high、ultra，spec §15；v1.8 产品命名\n"
             "  ADR-C057）：输入 = G,B,R[,A] 依次拼接的 float16 位平面\n"
             "  （uint16 LE 容器），经冻结映射转码值进 16-bit 管线——压缩与\n"
             "  整数档完全一致。组合冻结 GBR/16-bit/profile5/linear/qm0，\n"
@@ -353,7 +376,8 @@ static void print_usage_encode(void)
             "  qm = 量化矩阵（0 = flat；1 = Standard；2 = 444 Compact；\n"
             "       3 = 422 Low Compact；2 仅 GBR 4:4:4 12-bit，3 仅 YUV 4:2:2 10-bit）。\n"
             "  无 --tier 时默认 = 422-ultra 档（ADR-I010 视觉无损，qm0 qp58）。\n"
-            "  显式 --pixel-format/\n"
+            "  新 FLOAT 预设可用 --qp 自定义质量，偏离预设时不写档位标签。\n"
+            "  其他预设可用 --pixel-format/\n"
             "  --bit-depth/--qp/--chroma-qp-offset/--qmatrix/--image-profile 覆盖档位预设。真无损\n"
             "  归档不入档位菜单：--qp 28（10-bit 数学无损）。\n");
 }
@@ -406,6 +430,12 @@ static const toos_tier_preset kTierPresets[] = {
     { "float-medium", "toos Medium 16bit float", 2u, 16u, 4u, 0u, 72u },
     { "float-high",   "toos High 16bit float",   2u, 16u, 4u, 0u, 58u },
     { "float-ultra",  "toos Ultra 16bit float",  2u, 16u, 4u, 0u, 44u },
+    /* Companded, scene-linear binary16, carried as unsigned GBR codes. */
+    { "float-proxy",    "TOPOS FLOAT Proxy", 2u, 10u, 5u, 0u, 76u },
+    { "float-lt",       "TOPOS FLOAT LT",    2u, 10u, 5u, 0u, 72u },
+    { "float-standard", "TOPOS FLOAT",       2u, 12u, 5u, 0u, 72u },
+    { "float-hq",       "TOPOS FLOAT HQ",    2u, 12u, 5u, 0u, 67u },
+    { "float-xq",       "TOPOS FLOAT XQ",    2u, 12u, 5u, 0u, 64u },
     /* TRAW（Topos RAW）12-bit 家族（topos_traw_format_plan §1.1.1，2026-09-13
      * 拍板）：pf=3 CFA 4 相位平面 + profile 7 + qm0 冻结 + transfer=LOG0。
      * CQ 质量锚定预设：比率档名仅为定位标签，体积随内容浮动（无码控机）；
@@ -508,6 +538,21 @@ static size_t build_tmet(uint8_t tier_id, const char* label,
     return payload + 4u;
 }
 
+/* Reject non-numeric and overflowing values before narrowing them to the
+ * codec's byte fields. In particular, 256 must not bypass the FLOAT alpha check. */
+static int numeric_option(const char* key, const char* text, int low, int high, int* out)
+{
+    char* end = NULL;
+    errno = 0;
+    const long n = strtol(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || n < low || n > high) {
+        fprintf(stderr, "toos: %s requires an integer in %d..%d\n", key, low, high);
+        return 0;
+    }
+    *out = (int)n;
+    return 1;
+}
+
 static int cmd_encode(int argc, char** argv)
 {
     const char* in_path = NULL;
@@ -523,6 +568,7 @@ static int cmd_encode(int argc, char** argv)
      * （与旧版逐字节一致）。 */
     cfg.qp_base = 58u;
     cfg.slice_rows = 0u;
+    int slice_rows_explicit = 0;
     uint32_t width = 0, height = 0, bit_depth = 10, image_profile = 0xFFFFFFFFu;
     int overwrite = 0;
     int entropy_vlc = 8; /* 0=v1 1=vlc 8=rans2（V 代际收纳 2026-09-13：em 3/6/7 退役） */
@@ -531,22 +577,14 @@ static int cmd_encode(int argc, char** argv)
     const char* tier_id = NULL;
     int qmatrix = -1; /* -1 = 未指定（由档位或默认 flat 决定） */
     int chroma_qp_offset = 0;
+    int color_range = -1;
+    int color_primaries = 1;
     int half_mode = 0; /* --half：HALF 样本域（spec §15，2026-09-19） */
     int pf_explicit = 0, bd_explicit = 0, profile_explicit = 0, qp_explicit = 0;
 
     /* 预扫 --tier：预设先行填充 pf/bd/qp/qmatrix/profile，显式同名参数仍可覆盖 */
     for (int i = 0; i < argc; ++i) {
         if (strcmp(argv[i], "--tier") == 0 && i + 1 < argc) { tier_id = argv[i + 1]; }
-    }
-    /* --half 预扫（float-* 档位蕴含 half；其余整数域档位与 --half 互斥） */
-    for (int i = 0; i < argc; ++i) {
-        if (strcmp(argv[i], "--half") == 0) { half_mode = 1; }
-    }
-    if (tier_id != NULL && strncmp(tier_id, "float-", 6) == 0) { half_mode = 1; }
-    if (half_mode && tier_id != NULL && strncmp(tier_id, "float-", 6) != 0) {
-        fprintf(stderr, "toos: --half 与整数域档位互斥（float 请用 --tier float-* "
-                        "或 --qp 显式调节）\n");
-        return 2;
     }
     const toos_tier_preset* tier = NULL;
     if (tier_id != NULL) {
@@ -566,33 +604,60 @@ static int cmd_encode(int argc, char** argv)
         image_profile = tier->image_profile;
     }
 
+    const int float_mode = (tier != NULL && tier->image_profile == TC_IMG_PROFILE_FLOAT);
+    half_mode = (tier != NULL && tier->image_profile == TC_IMG_PROFILE_HALF_FLOAT);
     for (int i = 0; i < argc; ++i) {
         const char* a = argv[i];
+        int value;
         if (strcmp(a, "-o") == 0 && i + 1 < argc) { out_path = argv[++i]; }
-        else if (strcmp(a, "--width") == 0 && i + 1 < argc) { width = (uint32_t)atoi(argv[++i]); }
-        else if (strcmp(a, "--height") == 0 && i + 1 < argc) { height = (uint32_t)atoi(argv[++i]); }
-        else if (strcmp(a, "--tier") == 0 && i + 1 < argc) { ++i; } /* 预扫已消费 */
-        else if (strcmp(a, "--half") == 0) { /* 预扫已消费（无值开关） */ }
-        else if (strcmp(a, "--qmatrix") == 0 && i + 1 < argc) {
-            qmatrix = atoi(argv[++i]);
-            if (qmatrix < 0 || qmatrix > 3) {
-                fprintf(stderr, "toos: --qmatrix 需 0|1|2|3（得到 %d）\n", qmatrix);
-                return 2;
-            }
+        else if (strcmp(a, "--width") == 0 && i + 1 < argc) {
+            if (!numeric_option(a, argv[++i], 1, UINT16_MAX, &value)) { return 2; }
+            width = (uint32_t)value;
         }
-        else if (strcmp(a, "--pixel-format") == 0 && i + 1 < argc) { cfg.pixel_format = (uint8_t)atoi(argv[++i]); pf_explicit = 1; }
-        else if (strcmp(a, "--bit-depth") == 0 && i + 1 < argc) { bit_depth = (uint32_t)atoi(argv[++i]); bd_explicit = 1; }
-        else if (strcmp(a, "--profile") == 0 && i + 1 < argc) { cfg.profile = (uint8_t)atoi(argv[++i]); profile_explicit = 1; }
-        else if (strcmp(a, "--alpha-mode") == 0 && i + 1 < argc) { cfg.alpha_mode = (uint8_t)atoi(argv[++i]); }
-        else if (strcmp(a, "--alpha-bit-depth") == 0 && i + 1 < argc) { cfg.alpha_bit_depth = (uint8_t)atoi(argv[++i]); }
-        else if (strcmp(a, "--qp") == 0 && i + 1 < argc) { cfg.qp_base = (uint8_t)atoi(argv[++i]); qp_explicit = 1; }
-        else if (strcmp(a, "--chroma-qp-offset") == 0 && i + 1 < argc) {
-            chroma_qp_offset = atoi(argv[++i]);
-            if (chroma_qp_offset < -31 || chroma_qp_offset > 31) {
-                fprintf(stderr, "toos: --chroma-qp-offset 需 -31..31（得到 %d）\n",
-                        chroma_qp_offset);
+        else if (strcmp(a, "--height") == 0 && i + 1 < argc) {
+            if (!numeric_option(a, argv[++i], 1, UINT16_MAX, &value)) { return 2; }
+            height = (uint32_t)value;
+        }
+        else if (strcmp(a, "--tier") == 0 && i + 1 < argc) { ++i; } /* 预扫已消费 */
+        else if (strcmp(a, "--half") == 0) {
+            if (tier != NULL && tier->image_profile != TC_IMG_PROFILE_HALF_FLOAT) {
+                fprintf(stderr, "toos: --half conflicts with --tier %s\n", tier_id);
                 return 2;
             }
+            half_mode = 1;
+        }
+        else if (strcmp(a, "--qmatrix") == 0 && i + 1 < argc) {
+            if (!numeric_option(a, argv[++i], 0, 3, &qmatrix)) { return 2; }
+        }
+        else if (strcmp(a, "--pixel-format") == 0 && i + 1 < argc) {
+            if (!numeric_option(a, argv[++i], 0, 3, &value)) { return 2; }
+            cfg.pixel_format = (uint8_t)value; pf_explicit = 1;
+        }
+        else if (strcmp(a, "--bit-depth") == 0 && i + 1 < argc) {
+            if (!numeric_option(a, argv[++i], 8, 16, &value)) { return 2; }
+            bit_depth = (uint32_t)value; bd_explicit = 1;
+        }
+        else if (strcmp(a, "--profile") == 0 && i + 1 < argc) {
+            if (!numeric_option(a, argv[++i], 0, 7, &value)) { return 2; }
+            cfg.profile = (uint8_t)value; profile_explicit = 1;
+        }
+        else if (strcmp(a, "--alpha-premultiplied") == 0) {
+            cfg.alpha_premultiplied = 1u;
+        }
+        else if (strcmp(a, "--alpha-mode") == 0 && i + 1 < argc) {
+            if (!numeric_option(a, argv[++i], 0, 2, &value)) { return 2; }
+            cfg.alpha_mode = (uint8_t)value;
+        }
+        else if (strcmp(a, "--alpha-bit-depth") == 0 && i + 1 < argc) {
+            if (!numeric_option(a, argv[++i], 0, 16, &value)) { return 2; }
+            cfg.alpha_bit_depth = (uint8_t)value;
+        }
+        else if (strcmp(a, "--qp") == 0 && i + 1 < argc) {
+            if (!numeric_option(a, argv[++i], 0, 95, &value)) { return 2; }
+            cfg.qp_base = (uint8_t)value; qp_explicit = 1;
+        }
+        else if (strcmp(a, "--chroma-qp-offset") == 0 && i + 1 < argc) {
+            if (!numeric_option(a, argv[++i], -31, 31, &chroma_qp_offset)) { return 2; }
         }
         else if (strcmp(a, "--entropy") == 0 && i + 1 < argc) {
             const char* e = argv[++i];
@@ -617,12 +682,33 @@ static int cmd_encode(int argc, char** argv)
             else if (strcmp(r, "off") == 0) { rdo_on = 0; }
             else { fprintf(stderr, "toos: --rdo 需 on|off（得到 %s）\n", r); return 2; }
         }
-        else if (strcmp(a, "--slice-rows") == 0 && i + 1 < argc) { cfg.slice_rows = (uint8_t)atoi(argv[++i]); }
-        else if (strcmp(a, "--image-profile") == 0 && i + 1 < argc) { image_profile = (uint32_t)atoi(argv[++i]); }
-        else if (strcmp(a, "--color-range") == 0 && i + 1 < argc) { cfg.color_range = (uint8_t)atoi(argv[++i]); }
+        else if (strcmp(a, "--slice-rows") == 0 && i + 1 < argc) {
+            if (!numeric_option(a, argv[++i], 0, UINT8_MAX, &value)) { return 2; }
+            cfg.slice_rows = (uint8_t)value;
+            slice_rows_explicit = 1;
+        }
+        else if (strcmp(a, "--image-profile") == 0 && i + 1 < argc) {
+            if (!numeric_option(a, argv[++i], 0, TC_IMG_PROFILE_FLOAT, &value)) { return 2; }
+            image_profile = (uint32_t)value;
+        }
+        else if (strcmp(a, "--color-range") == 0 && i + 1 < argc) {
+            if (!numeric_option(a, argv[++i], 0, 1, &color_range)) { return 2; }
+        }
+        else if (strcmp(a, "--color-primaries") == 0 && i + 1 < argc) {
+            if (!numeric_option(a, argv[++i], 1, 12, &color_primaries)) { return 2; }
+            if (color_primaries != 1 && color_primaries != 6 && color_primaries != 9 && color_primaries != 12) {
+                fprintf(stderr, "toos: --color-primaries requires 1, 6, 9 or 12\n");
+                return 2;
+            }
+        }
         else if (strcmp(a, "--overwrite") == 0) { overwrite = 1; }
         else if (in_path == NULL) { in_path = a; }
         else { print_usage_encode(); return 2; }
+    }
+    if (float_mode && !slice_rows_explicit) {
+        /* Match _float_image_slice_rows. Allow 128 slices per plane including Alpha. */
+        cfg.slice_rows = width * height >= 3840u * 2160u ? 4u : 16u;
+        while (height > 1024u * cfg.slice_rows) { cfg.slice_rows *= 2u; }
     }
     if (entropy_vlc == 8) {
         /* V7-R2 上下文 rANS（视频现行默认，ADR-C038）。AQ（色度逐带 qp
@@ -653,12 +739,20 @@ static int cmd_encode(int argc, char** argv)
         fprintf(stderr, "toos: --chroma-qp-offset 对 RAW（pf=3）无色度语义（须 0）\n");
         return 2;
     }
+    if (cfg.alpha_premultiplied && (!float_mode || cfg.alpha_mode != 1u)) {
+        fprintf(stderr, "toos: --alpha-premultiplied requires a FLOAT tier with --alpha-mode 1\n");
+        return 2;
+    }
+    if (!float_mode && image_profile == TC_IMG_PROFILE_FLOAT) {
+        fprintf(stderr, "toos: image profile 5 requires a companded FLOAT tier\n");
+        return 2;
+    }
     cfg.visible_width = (uint16_t)width;
     cfg.visible_height = (uint16_t)height;
     cfg.bit_depth = (uint8_t)bit_depth;
     cfg.qp_delta_chroma = (int8_t)chroma_qp_offset;
     cfg.color_range = 1u;
-    cfg.color_primaries = 1u;
+    cfg.color_primaries = (uint8_t)color_primaries;
     /* H1（2026-09-21）：整数档写侧默认 sRGB EOTF（CICP 13）——图片
      * 默认 sRGB（写侧显式标注，非读侧猜测）；浮点 linear(8) / RAW
      * LOG0·linear 冻结对不变。旧文件（transfer=1）不回填不重解释。 */
@@ -672,7 +766,31 @@ static int cmd_encode(int argc, char** argv)
     if (cfg.alpha_mode != 0u && cfg.alpha_bit_depth == 0u) {
         cfg.alpha_bit_depth = (cfg.alpha_mode == 2u) ? 12u : 16u;
     }
-    if (half_mode) {
+    if (float_mode) {
+        if (color_primaries == 6) {
+            fprintf(stderr, "toos: FLOAT --color-primaries requires 1, 9 or 12\n");
+            return 2;
+        }
+        if (cfg.pixel_format != 2u || bit_depth != tier->bit_depth ||
+            (profile_explicit && cfg.profile != 5u) || image_profile != TC_IMG_PROFILE_FLOAT ||
+            cfg.alpha_mode > 1u || cfg.alpha_bit_depth != (cfg.alpha_mode ? 16u : 0u) ||
+            cfg.qmatrix_id != 0u ||
+            chroma_qp_offset != 0 || (color_range != -1 && color_range != 1)) {
+            fprintf(stderr, "toos: %s requires full-range linear GBR%u, profile 5, "
+                            "optional lossless alpha (mode 1), flat matrix, zero chroma offset\n",
+                    tier_id, (unsigned)tier->bit_depth);
+            return 2;
+        }
+        cfg.profile = 5u;
+        cfg.color_transfer = 8u;
+        /* Match scene-linear image export. No chroma-only AQ on RGB planes. */
+        cfg.reserved[1] = 0u;
+        if (cfg.reserved[0] == 8u && cfg.alpha_mode == 1u) {
+            cfg.reserved[7] = TC_ENCODE_COMPACT_ALPHA;
+        }
+        cfg.sar_num = 1u;
+        cfg.sar_den = 1u;
+    } else if (half_mode) {
         /* HALF 样本域（spec §15）：冻结组合 pf2/bd16/profile5 + linear +
          * qm0；默认 qp=20（Q=8 全内容可编地板；无损归档显式 --qp 0-10，
          * 内容域约束见 spec §15.3）。组合字段与用户显式值冲突 → 显式报错
@@ -770,7 +888,23 @@ static int cmd_encode(int argc, char** argv)
                     (unsigned long long)raw_total);
             return 1;
         }
+        if (float_mode && (fgetc(rf) != EOF || ferror(rf))) {
+            fclose(rf); free(mem);
+            fprintf(stderr, "toos: FLOAT input requires exactly %u binary16 planes\n",
+                    (unsigned)geo.plane_count);
+            return 1;
+        }
         fclose(rf);
+    }
+    if (float_mode) {
+        const size_t rgb_samples = (size_t)plane_sizes[0] * 3u;
+        if (cfg.alpha_mode && !tci_float_alpha_valid(mem + rgb_samples, 0, width, height)) {
+            fprintf(stderr, "toos: FLOAT alpha must be finite binary16 in [0,1]\n");
+            free(mem);
+            return 1;
+        }
+        rc = tc_image_half_to_float_codes(mem, rgb_samples, cfg.bit_depth, mem);
+        if (rc != TC_OK) { free(mem); return die(rc, "FLOAT input mapping"); }
     }
     {
         size_t o = 0;
@@ -891,6 +1025,8 @@ static int cmd_encode(int argc, char** argv)
             snprintf(label, sizeof(label),
                      half_mode ? "toos %s %ubit float" : "toos %s %ubit",
                      kQual[mtier], (unsigned)bit_depth);
+        } else if (float_mode && cfg.qp_base == tier->qp) {
+            snprintf(label, sizeof(label), "%s", tier->label);
         } else if (tier_id != NULL && strncmp(tier_id, "raw", 3) == 0) {
             /* M3-R1：TRAW 预设文件内展示名（N-6：toos RAW <bd>bit <N>:1，
              * 与应用导出侧同文——档位产物逐位一致验收含 TMET）。 */
@@ -1067,6 +1203,10 @@ static int cmd_benchmark(const char* path, int iters)
         out.struct_size = (uint32_t)sizeof(out);
         out.abi_version = TOPOS_CODEC_ABI_VERSION;
         rc = tc_image_decode(&io, views, &out);
+        if (rc >= 0 && info.idsc.sample_kind == TC_IMG_SAMPLE_KIND_FLOAT) {
+            rc = tc_image_float_planes_to_half_ex(views[0].pixels, views[1].pixels, views[2].pixels,
+                                                  (size_t)pw[0] * ph[0], info.bit_depth, info.idsc.flags);
+        }
         uint64_t t3 = now_ns();
         if (rc < 0) {
             free(t_probe); free(t_valid); free(t_dec); free(mem); fclose(f);
@@ -1078,7 +1218,8 @@ static int cmd_benchmark(const char* path, int iters)
     }
     report_percentiles("probe", t_probe, iters);
     report_percentiles("validate", t_valid, iters);
-    report_percentiles("decode", t_dec, iters);
+    report_percentiles(info.idsc.sample_kind == TC_IMG_SAMPLE_KIND_FLOAT
+                          ? "decode+inverse" : "decode", t_dec, iters);
     free(t_probe); free(t_valid); free(t_dec);
     free(mem);
     fclose(f);

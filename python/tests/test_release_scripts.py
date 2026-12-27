@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from topos_codec.topos_binding import candidate_library_paths
+
 REPO = Path(__file__).resolve().parents[2]
 SCRIPTS = REPO / "native" / "scripts"
 
@@ -23,15 +25,7 @@ def _lib_path() -> Path | None:
     if explicit:
         p = Path(explicit)
         return p if p.is_file() else None
-    for cand in (
-            REPO / "native/build/debug",
-            REPO / "native/build/release"):
-        for name in ("libtopos_codec.dylib", "topos_codec.dylib",
-                     "libtopos_codec.so", "topos_codec.so", "topos_codec.dll"):
-            p = cand / name
-            if p.is_file():
-                return p
-    return None
+    return next((p for p in candidate_library_paths() if p.is_file()), None)
 
 
 @pytest.fixture(scope="module")

@@ -88,6 +88,8 @@ extern "C" {
  * （tc_image_half_to_codes）转 u16 码值后进 bd=16 整数管线——压缩方式与
  * UINT 完全一致，样本域语义由 sample_kind 声明。仅 image_profile 4 可用。 */
 #define TC_IMG_SAMPLE_KIND_HALF    1u
+/* Scene-linear FLOAT companded to unsigned 10/12-bit codes (profile 5). */
+#define TC_IMG_SAMPLE_KIND_FLOAT   2u
 #define TC_IMG_LAYOUT_PLANAR       1u
 #define TC_IMG_ALPHA_ABSENT        0u
 #define TC_IMG_ALPHA_STRAIGHT      1u
@@ -102,8 +104,10 @@ extern "C" {
 /* HALF（2026-09-19）：GBR 4:4:4 float16 —— 内层 pf=2/bd=16/codec profile 5，
  * sample_kind=HALF；HDR 线性合成中间件 / 精确缓存（qp=0 无损） */
 #define TC_IMG_PROFILE_HALF_FLOAT  4u
+#define TC_IMG_PROFILE_FLOAT       5u /* GBR 4:4:4 10/12-bit codes, linear, optional binary16 alpha */
 
 #define TC_IMG_IDSC_FLAG_ORIENTATION_NORMALIZED 0x1u
+#define TC_IMG_IDSC_FLAG_FLOAT_HIGHLIGHTS       0x2u /* FLOAT only, §16.2 revised curve */
 
 /* ================ 解析结构（host 字节序；pack/unpack 显式偏移） ================ */
 
@@ -139,7 +143,7 @@ typedef struct topos_image_idsc {
     uint32_t abi_version;
     uint16_t idsc_version_major;   /* = 1 */
     uint16_t idsc_version_minor;   /* = 0 */
-    uint32_t flags;                /* bit0 = orientation_normalized */
+    uint32_t flags;                /* TC_IMG_IDSC_FLAG_* */
     int32_t display_x_min, display_y_min, display_x_max, display_y_max;
     int32_t data_x_min, data_y_min, data_x_max, data_y_max;
     uint32_t orientation;          /* 1..8（EXIF 语义）；v1 writer 只写 1 */
@@ -147,7 +151,7 @@ typedef struct topos_image_idsc {
     uint32_t pixel_aspect_den;     /* ≥ 1 */
     uint8_t channel_model;         /* TC_IMG_CHANNEL_MODEL_* */
     uint8_t channel_count;         /* 3/4 */
-    uint8_t sample_kind;           /* TC_IMG_SAMPLE_KIND_UINT（v1） */
+    uint8_t sample_kind;           /* TC_IMG_SAMPLE_KIND_* */
     uint8_t valid_bit_depth;       /* 8/10/12 */
     uint8_t container_bit_depth;   /* 10/12/16 */
     uint8_t storage_layout;        /* TC_IMG_LAYOUT_PLANAR（v1） */
@@ -212,10 +216,36 @@ int32_t tc_image_validate(const topos_io* io, uint32_t flags, topos_image_info* 
 /* 解码到 caller-provided planes。planes[i] 需填 pixels/stride（struct_size/
  * abi_version 须合法）；几何由 tc_image_query_decode_buffer 或 info 镜像决定。
  * 全程语义 == 对 PIXL 直接调用 tc_frame_decode（无层间分叉）；
+ * FLOAT 的前三平面按 IDSC 调用 tc_image_float_planes_to_half_ex。可选第四平面直接为 binary16。
  * 返回码、conceal 语义与 codec 一致（TC_WARN_CONCEALED = 帧仍交付）。 */
 int32_t tc_image_decode(const topos_io* io,
                         const topos_plane_view planes[TC_FRAME_MAX_PLANES],
                         topos_frame_output* out_info);
+
+/* Full-resolution decode with a reusable decoder. info must come from a
+ * successful tc_image_probe on the same io. The packet header is checked
+ * against info before decoding into the caller's planes. Supply all output
+ * planes and use the decoder from one thread at a time. */
+int32_t tc_image_decode_prepared(const topos_io* io, const topos_image_info* info,
+                                tc_decoder* decoder,
+                                const topos_plane_view planes[TC_FRAME_MAX_PLANES],
+                                topos_frame_output* out_info);
+
+/* Prepared FLOAT only. Return three scene-linear binary16 planes, plus the
+ * unchanged binary16 coverage plane when present. Same view/stride rules. */
+int32_t tc_image_decode_float_prepared(const topos_io* io, const topos_image_info* info,
+                                tc_decoder* decoder,
+                                const topos_plane_view planes[TC_FRAME_MAX_PLANES],
+                                topos_frame_output* out_info);
+
+/* Exact 2:1, 4:1 or 8:1 FLOAT preview of unfiltered slice packets. Integrates
+ * linear light weighted by coverage, preserving straight/premult association.
+ * All planes are binary16 at the requested dimensions. Unsupported layouts
+ * return TC_ERR_UNSUPPORTED_PROFILE for full decode + linear area filtering. */
+int32_t tc_image_decode_float_preview_prepared(const topos_io* io, const topos_image_info* info,
+                                tc_decoder* decoder, uint32_t target_width, uint32_t target_height,
+                                const topos_plane_view planes[TC_FRAME_MAX_PLANES],
+                                topos_frame_output* out_info);
 
 /* 解码到 caller-provided 的目标尺寸平面（仅允许缩小，不放大）。目标几何
  * 按 visible_width/height 计算，4:2:2 的 U/V 宽度仍为 ceil(width/2)。
@@ -223,7 +253,7 @@ int32_t tc_image_decode(const topos_io* io,
  * 精确 scaled request；两者都消除 Python/numpy 中间缩放副本。现有 V1/V2
  * 码流仍须顺序消费全部变长熵码字，真正跳过高频字节段属于 V7-A/V7-B。
  * out_info 的 visible/coded 尺寸为目标尺寸，slice 状态沿用源帧解码结果。
- * 这是增量 API，不改变 tc_image_decode 的既有语义。 */
+ * FLOAT 缩小请求返回 TC_ERR_UNSUPPORTED_PROFILE，调用方应先逆映射再缩放。 */
 int32_t tc_image_decode_preview(const topos_io* io,
                                 uint32_t target_width,
                                 uint32_t target_height,
@@ -290,6 +320,67 @@ int32_t tc_image_query_capabilities(topos_image_capabilities* out);
  * （同 P1-12 tc_convert_packed_rgb 契约模式）。 */
 int32_t tc_image_half_to_codes(const uint16_t* half, size_t n, uint16_t* codes);
 int32_t tc_image_codes_to_half(const uint16_t* codes, size_t n, uint16_t* half);
+
+/* Scene-linear FLOAT. The compact 10/12-bit words must never be displayed
+ * as linear integer RGB. Both planar maps allow src == dst. Non-finite
+ * HALF inputs, out-of-range words, or unsupported depths return an error.
+ * Discard the output on failure. Packed data is RGB or BGR, 3 channels of
+ * native binary16/32, and n is the number of pixels. Output planes must be
+ * disjoint from each other and the input. Depth-only maps use the current
+ * curve, as does tc_image_derive_idsc for newly encoded FLOAT packets.
+ * Preserve the original IDSC flags when rewrapping existing FLOAT packets. */
+int32_t tc_image_half_to_float_codes(const uint16_t* half, size_t n,
+                                     uint8_t bit_depth, uint16_t* codes);
+int32_t tc_image_float_codes_to_half(const uint16_t* codes, size_t n,
+                                     uint8_t bit_depth, uint16_t* half);
+int32_t tc_image_packed_to_float_codes(const void* pixels, size_t n,
+                                       uint8_t sample_bytes, uint8_t bgr,
+                                       uint8_t bit_depth, uint16_t* g,
+                                       uint16_t* b, uint16_t* r);
+
+/* Like packed RGB, with a fourth straight or associated coverage sample.
+ * Alpha must be finite in [0,1]. Its binary16 bits bypass RGB companding. */
+int32_t tc_image_rgba_to_float_codes(const void* pixels, size_t n,
+                                     uint8_t sample_bytes, uint8_t bgr, uint8_t bit_depth,
+                                     uint16_t* g, uint16_t* b, uint16_t* r, uint16_t* a);
+/* In-place inverse for three disjoint tight color planes of n samples each. */
+int32_t tc_image_float_planes_to_half(uint16_t* g, uint16_t* b, uint16_t* r,
+                                     size_t n, uint8_t bit_depth);
+/* For codes read from a file, pass the probed IDSC flags to select the
+ * correct curve, including original FLOAT files without the highlight bit. */
+int32_t tc_image_float_planes_to_half_ex(uint16_t* g, uint16_t* b, uint16_t* r,
+                                        size_t n, uint8_t bit_depth, uint32_t idsc_flags);
+
+/* Full-resolution finite binary16 GBR planes to packed full-range BGR8/16.
+ * Quantize clamp(x,0,1) with ties to even. No transfer or gamut conversion.
+ * Buffers are tight, naturally aligned and nonoverlapping. peak_half receives
+ * the binary16 word for max(0,G,B,R) across the image before clipping. */
+int32_t tc_image_half_to_sdr_bgr(const uint16_t* g, const uint16_t* b, const uint16_t* r,
+                                 size_t n, uint8_t depth, void* dst, uint16_t* peak_half);
+
+/* Tightly packed RGB(A) or BGR(A), native-endian binary16 or binary32.
+ * Output planes hold n mapped words each, in G/B/R/A order. A may be NULL.
+ * Three-channel input with an A output writes opaque alpha. Buffers must
+ * not overlap and must be naturally aligned. Binary32 is rounded to
+ * binary16, ties to even. */
+int32_t tc_image_packed_to_half_codes(const void* pixels, size_t n,
+                                      uint8_t channels, uint8_t sample_bytes,
+                                      uint8_t bgr, uint16_t* g, uint16_t* b,
+                                      uint16_t* r, uint16_t* a);
+
+/* Interleave n mapped G/B/R/A words into n tightly packed RGBA binary16
+ * pixels. A may be NULL for opaque output. Buffers must not overlap. */
+int32_t tc_image_half_codes_to_rgba(const uint16_t* g, const uint16_t* b,
+                                    const uint16_t* r, const uint16_t* a,
+                                    size_t n, uint16_t* rgba);
+
+/* Map tightly packed top-down GBR(A) code planes to tightly packed RGBA
+ * binary16. A may be NULL for opaque output. bottom_up == 1 reverses row
+ * order while packing. Buffers must not overlap and must be naturally aligned. */
+int32_t tc_image_half_codes_to_rgba_rows(const uint16_t* g, const uint16_t* b,
+                                         const uint16_t* r, const uint16_t* a,
+                                         size_t width, size_t height, uint8_t bottom_up,
+                                         uint16_t* rgba);
 
 /* 从一个合法 TPIC elementary packet 派生与之十项交叉一致的 IDSC（spec §6.1）。
  * image_profile：TC_IMG_PROFILE_*，须与 packet 内容匹配（GBR10→HQ、GBR12→XQ、

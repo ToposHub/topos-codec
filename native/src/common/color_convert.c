@@ -116,7 +116,7 @@ static inline void cvt_yuv_pixel(const cvt_ctx* c, const uint8_t* row,
 
 static void cvt_rows(const cvt_ctx* c, uint32_t y0, uint32_t y1);
 
-/* ---- P-速③b：u8 族 AVX2 分发（位精确契约见 color_convert_simd.h） ---- */
+/* ---- P-速③b：u8/u16 族 AVX2 分发（位精确契约见 color_convert_simd.h） ---- */
 #if defined(__x86_64__) || defined(_M_X64)
 #define TC_CVT_HAVE_SIMD 1
 #else
@@ -208,6 +208,7 @@ static void cvt_simd_ctx_fill(const cvt_ctx* c, tc_cvt_simd_ctx* s)
     s->width = c->p->width;
     s->mode = c->mode;
     s->nch = c->nch;
+    s->smp = c->smp;
     s->ro = c->ro;
     s->go = c->go;
     s->bo = c->bo;
@@ -234,10 +235,10 @@ static void cvt_rows(const cvt_ctx* c, uint32_t y0, uint32_t y1)
 #if TC_CVT_HAVE_SIMD
     int mode = atomic_load_explicit(&g_cvt_simd_mode, memory_order_relaxed);
     if (mode < 0) { mode = tc_cvt_have_avx2() ? 1 : 0; }
-    if (mode != 0 && c->smp == 1u) {
+    if (mode != 0) {
         tc_cvt_simd_ctx s;
         cvt_simd_ctx_fill(c, &s);
-        tc_cvt_rows_u8_avx2(&s, y0, y1, cvt_scalar_tail, (void*)c);
+        tc_cvt_rows_avx2(&s, y0, y1, cvt_scalar_tail, (void*)c);
         return;
     }
 #endif
@@ -380,6 +381,13 @@ int32_t tc_convert_packed_rgb(const topos_cvt_params* params)
         c.v_st = params->v_stride ? params->v_stride : params->width;
     }
     c.a_st = params->a_stride ? params->a_stride : params->width;
+
+    const uint32_t chroma_width = c.mode == TOPOS_CVT_OUT_YUV422 ? c.cw : params->width;
+    if (c.y_st < params->width || c.u_st < chroma_width || c.v_st < chroma_width ||
+        (params->a_out != NULL && c.a_st < params->width)) {
+        tc_set_error(TC_ERR_INVALID_ARGUMENT, "cvt: output stride too small");
+        return TC_ERR_INVALID_ARGUMENT;
+    }
 
     /* src_stride = 0 → 紧密 w*nch*smp（≤ 32768*4*2 = 256KiB，无溢出） */
     c.src_stride = params->src_stride;

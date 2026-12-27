@@ -7,17 +7,21 @@ sizeof / abi_version 一致性在 ToposCodec 初始化时强制校验（风险 R
 from __future__ import annotations
 
 import ctypes
+import io
 import logging
 import os
 import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    import numpy as np
 
 _LOG = logging.getLogger(__name__)
 
-# —— 常量镜像（native/topos_codec/include/topos_codec.h，值冻结） ——
+# —— 常量镜像（native/include/topos_codec.h，值冻结） ——
 TOPOS_CODEC_ABI_VERSION = 2
 
 TC_OK = 0
@@ -55,6 +59,9 @@ TC_DECODE_QUALITY_FAST = 1
 TC_DECODE_QUALITY_BALANCED = 2
 TC_DECODE_QUALITY_HIGH = 3
 TC_DECODE_FLAG_DROP_ALPHA = 1 << 0
+# 跳过输出去块滤波（位流 flags bit2 承载的输出特性）：预览/弱机提速开关。
+# 只对带该特性位的流可见；旧库对该位非零干净拒绝 → 调用方须先查能力位。
+TC_DECODE_FLAG_NO_DEBLOCK = 1 << 1
 
 TOPOS_CPU_X86_AVX2 = 1 << 0
 TOPOS_CPU_X86_AVX512F = 1 << 1
@@ -69,6 +76,9 @@ TC_CODEC_CAP_HOST_VISIBLE_GPU_SURFACE = 1 << 4
 TC_CODEC_CAP_V7A_BAND_DECODE = 1 << 5  # 已退役（2026-09-13 归档）：native 不再广播，v7a_band_decode 恒 False
 TC_CODEC_CAP_V7B_SCALABLE_BASE = 1 << 6
 TC_CODEC_CAP_DECODE_DROP_ALPHA = 1 << 7
+TC_CODEC_CAP_DECODE_NO_DEBLOCK = 1 << 8  # request flags: skip output deblock
+TC_CODEC_CAP_ENCODE_AC_DEADZONE = 1 << 9
+TC_ENCODE_AC_DEADZONE_EIGHTH = 1
 TC_CODEC_MAX_DIM = 16384
 TC_CODEC_AUTO_2K_MAX_DIM = 2048
 # v1.5 qp 域上限（ADR-C031；native TC_QP_MAX）。qp≥64 需帧头 minor=4
@@ -123,7 +133,6 @@ TOPOS_MOVIE_CAPS = {
 # libtopos_codec.* 仅为历史构建的陈旧产物，排在新名之后兜底。
 _LIB_NAMES = ("topos_codec.dylib", "topos_codec.so", "topos_codec.dll",
               "libtopos_codec.dylib", "libtopos_codec.so")
-_BUILD_CONFIGS = ("release", "debug", "asan", "ubsan", "fuzz")
 
 # Windows 无 os.pread/os.pwrite（POSIX 独有）——IO 回调按平台分派。
 # 注意：Windows 上还必须逐 fd 强制 O_BINARY——CPython 的 os.open 默认
@@ -585,6 +594,15 @@ class ToposCodecCapabilities:
     def decode_drop_alpha(self) -> bool:
         return bool(self.flags & TC_CODEC_CAP_DECODE_DROP_ALPHA)
 
+    @property
+    def decode_no_deblock(self) -> bool:
+        """native 是否解释 TC_DECODE_FLAG_NO_DEBLOCK（跳过输出去块）。"""
+        return bool(self.flags & TC_CODEC_CAP_DECODE_NO_DEBLOCK)
+
+    @property
+    def encode_ac_deadzone(self) -> bool:
+        return bool(self.flags & TC_CODEC_CAP_ENCODE_AC_DEADZONE)
+
 
 @dataclass(frozen=True)
 class ToposFrameStats:
@@ -749,7 +767,7 @@ def _make_decode_request(
         TC_DECODE_MEMORY_HOST_VISIBLE_GPU,
     ):
         raise ToposCodecError(f"不支持的 decode memory_type: {memory_type}")
-    if int(flags) & ~TC_DECODE_FLAG_DROP_ALPHA:
+    if int(flags) & ~(TC_DECODE_FLAG_DROP_ALPHA | TC_DECODE_FLAG_NO_DEBLOCK):
         raise ToposCodecError(f"不支持的 decode flags: {flags}")
     if target_size is None:
         width = height = 0
@@ -1200,15 +1218,15 @@ class ToposDecoder:
 
 
 def _repo_root() -> Path:
-    # src/shared/codec/topos_binding.py → 上溯 3 级为仓库根
-    return Path(__file__).resolve().parents[3]
+    # python/topos_codec/topos_binding.py → standalone source tree
+    return Path(__file__).resolve().parents[2]
 
 
 def candidate_library_paths() -> List[Path]:
     """自动搜索 libtopos_codec 的候选路径（显式指定优先级更高，见 load_library）。
 
     覆盖两种布局：
-    1. 仓库开发布局：``<root>/native/topos_codec/build/<cfg>/<name>``；
+    1. 仓库开发布局：``<root>/build/<cfg>/<name> or <root>/native/build/<cfg>/<name>``；
     2. 独立发布布局：绑定模块同级或其父级的 ``lib/`` 目录（发布包把
        dylib/so/dll 放在 ``python/topos_codec/lib/`` 即可被找到）。
     """
@@ -1228,15 +1246,26 @@ def candidate_library_paths() -> List[Path]:
                 paths.append(candidate)
                 seen.add(candidate)
 
-    for cfg in _BUILD_CONFIGS:
-        append_build_dir(build_root / cfg)
+    # Only search development builds inside a source checkout.
+    if (root / "native" / "CMakeLists.txt").is_file():
+        for base in (root / "build", build_root):
+            for cfg in ("release", "debug", ""):
+                directory = base / cfg
+                append_build_dir(directory)
+                if sys.platform == "win32":
+                    for subdir in ("Release", "Debug"):
+                        append_build_dir(directory / subdir)
 
-    # Windows 开发构建常按工具链命名（例如 win-release-zig4），不一定
-    # 落在固定的 release/debug 目录。只扫描 codec 自己的 build 根目录，
-    # 不递归到仓库其它目录，避免把测试素材或第三方 DLL 当成 codec。
+    # Windows 开发构建常按工具链命名（例如 win-release-zig9），不一定
+    # 落在固定的 release/debug 目录。只接受 ``win-release*`` 命名的正式
+    # 构建目录：W01 实查发现字母序扫描会让测试构建（win-half-tests，
+    # 半途构建缺符号）先于正式构建被选中；asan/fuzz/half-tests 等其余
+    # 目录一律不作生产候选（显式 TOPOS_CODEC_LIB 仍可指定任意路径）。
+    # 只扫描 codec 自己的 build 根目录，不递归到仓库其它目录，避免把
+    # 测试素材或第三方 DLL 当成 codec。
     if sys.platform == "win32" and build_root.is_dir():
         for directory in sorted(build_root.iterdir(), key=lambda p: p.name.lower()):
-            if directory.is_dir():
+            if directory.is_dir() and directory.name.lower().startswith("win-release"):
                 append_build_dir(directory)
                 # VS 多配置生成器把产物放在配置子目录（<dir>/Release|Debug）；
                 # 单配置（Ninja/MinGW）直接在 <dir> 下——两种布局都探测
@@ -1248,6 +1277,97 @@ def candidate_library_paths() -> List[Path]:
         for name in _LIB_NAMES:
             paths.append(Path(meipass) / name)
     return paths
+
+
+# ---------------- PE 架构校验（W01：打包查找不能只验文件存在） ----------------
+#
+# 旧实现在 Windows 上把"文件存在"当唯一预检，两类坏候选直接交给 CDLL：
+# ① 错架构 DLL（x86 产物混入 x64 环境）→ WinError 193，报错与"文件损坏"
+#    无法区分；② 伪 DLL（构建系统把 `!<arch>` 静态归档命名成 .dll，
+#    win-release-zig4 实案）→ 同样 193。加载前读 PE 头 machine 字段，
+#    与当前解释器架构对拍：不匹配/非 PE 的候选带原因跳过，不冒充可加载库。
+
+_PE_MACHINE_BY_PYTHON_ARCH = {
+    'AMD64': 0x8664,
+    'x86': 0x014C,
+    'ARM64': 0xAA64,
+    'ARM32': 0x01C4,
+}
+
+
+def pe_machine_type(path: Path) -> Optional[int]:
+    """读 PE 文件的 machine 类型；非 PE/损坏/不可读返回 None。"""
+    try:
+        with open(path, 'rb') as f:
+            if f.read(2) != b'MZ':
+                return None
+            f.seek(0x3C)
+            pe_off_bytes = f.read(4)
+            if len(pe_off_bytes) != 4:
+                return None
+            f.seek(int.from_bytes(pe_off_bytes, 'little'))
+            if f.read(4) != b'PE\x00\x00':
+                return None
+            machine = f.read(2)
+            if len(machine) != 2:
+                return None
+            return int.from_bytes(machine, 'little')
+    except OSError:
+        return None
+
+
+def dll_matches_current_arch(path: Path) -> tuple:
+    """.dll 候选的 PE 合法性全平台判定；machine 对拍仅 Windows。
+
+    伪 DLL（`!<arch>` 静态归档等）在任何宿主都不是合法 PE——非 Windows
+    宿主上跨机 checkout 常含 Windows 构建目录，解析判定必须同样生效，
+    否则伪 DLL 只能落到 CDLL 的平台级报错，与"文件损坏"不可区分。
+    非 .dll 后缀（.so/.dylib）不在本判定域，恒真；合法 PE 在非
+    Windows 宿主不判 machine（CDLL 兜底），仅 Windows 对拍解释器架构。
+
+    Returns:
+        (ok, reason)：ok=False 时 reason 说明 machine 实测/期望值或"非PE"。
+    """
+    if path.suffix.lower() != '.dll':
+        return True, ''
+    machine = pe_machine_type(path)
+    if machine is None:
+        return False, f'not_a_pe_image:{path.name}'
+    if sys.platform != 'win32':
+        return True, ''
+    import platform as _platform
+
+    expected = _PE_MACHINE_BY_PYTHON_ARCH.get(_platform.machine())
+    if expected is None:  # 未知架构：不阻塞加载，交给 CDLL 兜底判定
+        return True, ''
+    if machine != expected:
+        return False, (
+            f'arch_mismatch:{path.name}:machine=0x{machine:04X}'
+            f',expected=0x{expected:04X}')
+    return True, ''
+
+
+#: load_library 搜索的最低导出门槛（W01）。这些符号在当前绑定层为必选
+#: （`_configure_signatures` 无 hasattr 守卫直接访问）；候选库加载成功但
+#: 缺其中任一 → 视为陈旧构建，跳过继续搜索，不悄然选用（旧库选中的
+#: 报错会推迟到首次使用处，与"文件损坏"不可区分）。
+#: 维护契约：绑定层新增必选导出时同步登记于此。
+_REQUIRED_EXPORTS = (
+    'tc_abi_version', 'tc_version', 'tc_mux_add_packet',
+    'tc_mux_add_audio', 'tc_mux_add_audio_track', 'tc_mux_set_audio_asc',
+    'tc_mux_set_timecode', 'tc_movie_timecode',
+    'tc_movie_audio_info', 'tc_movie_read_audio',
+    'tc_movie_audio_track_count', 'tc_movie_read_audio_at',
+)
+
+
+def _missing_required_exports(lib: ctypes.CDLL) -> list:
+    """必选导出缺失清单（空列表 = 通过）。"""
+    missing = []
+    for name in _REQUIRED_EXPORTS:
+        if not hasattr(lib, name):
+            missing.append(name)
+    return missing
 
 
 def load_library(path: Optional[str] = None) -> ctypes.CDLL:
@@ -1266,21 +1386,35 @@ def load_library(path: Optional[str] = None) -> ctypes.CDLL:
     failures: List[str] = []
     for cand in candidate_library_paths():
         if cand.is_file():
+            arch_ok, arch_reason = dll_matches_current_arch(cand)
+            if not arch_ok:
+                failures.append(f"{cand}: {arch_reason}")
+                continue
             try:
-                return ctypes.CDLL(str(cand))
+                lib = ctypes.CDLL(str(cand))
             except OSError as exc:
                 # 某些 Windows 构建系统会把 import/static archive 命名成
                 # .dll。继续尝试其它构建目录，而不是让第一个伪 DLL
                 # 阻塞真正的共享库。
                 failures.append(f"{cand}: {exc}")
+                continue
+            missing = _missing_required_exports(lib)
+            if missing:
+                # 陈旧构建（可加载但缺必选导出）：不悄然选用，记录后继续
+                failures.append(
+                    f"{cand}: missing_exports:{missing[:3]}"
+                    f"{'…' if len(missing) > 3 else ''}")
+                continue
+            return lib
         tried.append(str(cand))
     if failures:
         raise ToposCodecError(
-            "找到 libtopos_codec 候选文件，但都无法加载；请重新构建 Windows DLL。"
+            "找到 libtopos_codec 候选文件，但都无法加载（含架构不匹配）；"
+            "请为当前系统和处理器架构重新构建动态库。"
             f"失败详情: {failures[:3]}"
         )
     raise ToposCodecError(
-        "未找到 libtopos_codec；请先运行 bash native/topos_codec/run_tests.sh 构建，"
+        "未找到 libtopos_codec；请先运行 bash native/run_tests.sh 构建，"
         "或将动态库放入本模块同级 lib/ 目录，或用 TOPOS_CODEC_LIB 环境变量显式指定。"
         f"已尝试: {tried[:6]}…"
     )
@@ -1353,6 +1487,22 @@ def resolve_topos_codec_library(path: Optional[str] = None) -> ToposLibraryResol
         status=LIB_RESOLUTION_NOT_FOUND,
         detail="candidate_library_paths() 无任何 libtopos_codec 候选文件",
     )
+
+
+def first_resolved_library(path: Optional[str] = None) -> Tuple[str, Optional[str], Optional[ctypes.CDLL]]:
+    """测试/工具用：解析第一个可加载且 ABI 兼容的库。
+
+    Returns:
+        (status, library_path, library)：status 为 LIB_RESOLUTION_*；
+        library 仅在 ok 时非 None。调用方据此 skip（not_found）或
+        fail（incompatible，带 detail）——不再裸迭代候选文件名（旧
+        用法会把 `!<arch>` 伪 DLL 直接交给 CDLL，WinError 193 与
+        "文件损坏"不可区分，W01 实案 win-release-zig4）。
+    """
+    r = resolve_topos_codec_library(path)
+    if r.status != LIB_RESOLUTION_OK or r.library_path is None:
+        return r.status, r.library_path, None
+    return r.status, r.library_path, load_library(r.library_path)
 
 
 def _decode(raw: Optional[bytes]) -> str:
@@ -1961,7 +2111,12 @@ class ToposMovieFile:
     def __init__(self, codec: "ToposCodec", path: str) -> None:
         self._codec = codec
         self._fd = _open_binary(path, os.O_RDONLY)
-        self._length = os.fstat(self._fd).st_size
+        file_stat = os.fstat(self._fd)
+        self._length = file_stat.st_size
+        self._file_identity = (
+            file_stat.st_dev, file_stat.st_ino, file_stat.st_size, file_stat.st_mtime_ns,
+        )
+        self._callback_file: io.FileIO | None = None
         # P1-11：优先 fd 直读（native pread，零跨语言拷贝）；旧 dylib 或
         # open_fd 失败回退 read 回调（语义一致，多一次 Python 拷贝）
         self._uses_fd_path = False
@@ -1984,6 +2139,14 @@ class ToposMovieFile:
         # Windows lseek+read 回调的实例级互斥（_HAS_PREAD 平台不参与热路径）；
         # 必须在首次 tc_movie_open 之前就位——open 期间即会触发读回调
         self._read_lock = threading.Lock()
+        if _IS_WINDOWS:
+            # Bundled Python and a separately built DLL can use different C runtimes.
+            # In the callback fallback, read straight into the native caller's buffer.
+            try:
+                self._callback_file = io.FileIO(self._fd, "rb", closefd=False)
+            except OSError:
+                os.close(self._fd)
+                raise
         self._io = _CIo(
             struct_size=ctypes.sizeof(_CIo),
             abi_version=TOPOS_CODEC_ABI_VERSION,
@@ -1996,6 +2159,8 @@ class ToposMovieFile:
         movie = ctypes.c_void_p()
         status = int(codec._lib.tc_movie_open(ctypes.byref(self._io), ctypes.byref(movie)))
         if status != TC_OK:
+            if self._callback_file is not None:
+                self._callback_file.close()
             os.close(self._fd)
             raise ToposCodecError(
                 f"tc_movie_open 失败 [{status}]: {codec.last_error()}"
@@ -2010,6 +2175,17 @@ class ToposMovieFile:
 
     def _read_cb(self, _ctx: int, off: int, buf: int, length: int) -> int:
         try:
+            if self._callback_file is not None:
+                output = memoryview((ctypes.c_ubyte * length).from_address(buf)).cast("B")
+                with self._read_lock:
+                    self._callback_file.seek(off)
+                    received = 0
+                    while received < length:
+                        count = self._callback_file.readinto(output[received:])
+                        if not count:
+                            return -14  # TC_ERR_IO
+                        received += count
+                return 0
             data = _pread_full(self._fd, length, off, self._read_lock)
             if len(data) != length:
                 return -14  # TC_ERR_IO
@@ -2033,20 +2209,61 @@ class ToposMovieFile:
         M2：消除每帧 create_string_buffer 分配；返回缓冲与实例绑定——下一次
         调用即覆盖内容，调用方须在再次调用前完成消费（或自行物化 bytes）。
         """
-        need = ctypes.c_size_t(0)
+        size = self._packet_size(index)
+        if self._pkt_buf is None or self._pkt_cap < size:
+            self._pkt_buf = ctypes.create_string_buffer(size)
+            self._pkt_cap = size
+        self._read_packet_into(index, self._pkt_buf, self._pkt_cap)
+        return self._pkt_buf, size
+
+    def _packet_size(self, index: int) -> int:
+        need = ctypes.c_size_t()
         status = int(self._codec._lib.tc_movie_packet(
             self._movie, index, None, 0, ctypes.byref(need)))
-        if status == -15:  # TC_ERR_BUFFER_TOO_SMALL → 正常探测
-            if self._pkt_buf is None or self._pkt_cap < need.value:
-                self._pkt_buf = ctypes.create_string_buffer(need.value)
-                self._pkt_cap = need.value
-            status = int(self._codec._lib.tc_movie_packet(
-                self._movie, index, self._pkt_buf, self._pkt_cap, None))
+        if status != TC_ERR_BUFFER_TOO_SMALL:
+            raise ToposCodecError(
+                f"tc_movie_packet({index}) 探测失败 [{status}]: {self._codec.last_error()}"
+            )
+        return need.value
+
+    def _read_packet_into(self, index: int, buffer: ctypes.Array, capacity: int) -> None:
+        status = int(self._codec._lib.tc_movie_packet(
+            self._movie, index, buffer, capacity, None))
         if status != TC_OK:
             raise ToposCodecError(
                 f"tc_movie_packet({index}) 失败 [{status}]: {self._codec.last_error()}"
             )
-        return self._pkt_buf, need.value
+
+    @property
+    def packet_file_identity(self) -> tuple[int, int, int, int]:
+        """Identity of the open file, used to verify independently opened readers."""
+        return self._file_identity
+
+    def packet_owned(self, index: int, max_bytes: int) -> tuple[ctypes.Array, int] | None:
+        """Read into an owned buffer, or decline the packet before allocation."""
+        size = self._packet_size(index)
+        if size > max_bytes:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        self._read_packet_into(index, buf, size)
+        return buf, size
+
+    def _base_packet_size(self, index: int) -> int:
+        """Inspect the directory without allocating or reading the residual."""
+        if not getattr(self._codec, "_has_movie_packet_base", False):
+            raise ToposCodecError("libtopos_codec 缺少 tc_movie_packet_base 符号")
+        need = ctypes.c_size_t()
+        status = int(self._codec._lib.tc_movie_packet_base(
+            self._movie, index, None, 0, ctypes.byref(need)))
+        if status != TC_ERR_BUFFER_TOO_SMALL:
+            raise ToposCodecError(
+                f"tc_movie_packet_base({index}) 探测失败 [{status}]: "
+                f"{self._codec.last_error()}"
+            )
+        return need.value
+
+    def has_base_packet(self, index: int) -> bool:
+        return self._base_packet_size(index) < self._packet_size(index)
 
     def packet_base_into(self, index: int) -> "tuple[ctypes.Array, int, bool]":
         """读取预览用的最小独立 packet（V7-B 只读 base byte range）。
@@ -2056,27 +2273,11 @@ class ToposMovieFile:
         方可把 REDUCED/AUTO_2K 请求改成 base packet 上的 FULL 解码，避免
         对原始高分辨率 packet 做完整 I/O。
         """
-        if not getattr(self._codec, "_has_movie_packet_base", False):
-            raise ToposCodecError("libtopos_codec 缺少 tc_movie_packet_base 符号")
-        full_need = ctypes.c_size_t(0)
-        status = int(self._codec._lib.tc_movie_packet(
-            self._movie, index, None, 0, ctypes.byref(full_need)))
-        if status != TC_ERR_BUFFER_TOO_SMALL:
-            raise ToposCodecError(
-                f"tc_movie_packet({index}) 探测失败 [{status}]: "
-                f"{self._codec.last_error()}"
-            )
-        need = ctypes.c_size_t(0)
-        status = int(self._codec._lib.tc_movie_packet_base(
-            self._movie, index, None, 0, ctypes.byref(need)))
-        if status != TC_ERR_BUFFER_TOO_SMALL:
-            raise ToposCodecError(
-                f"tc_movie_packet_base({index}) 探测失败 [{status}]: "
-                f"{self._codec.last_error()}"
-            )
-        if self._pkt_buf is None or self._pkt_cap < need.value:
-            self._pkt_buf = ctypes.create_string_buffer(need.value)
-            self._pkt_cap = need.value
+        full_size = self._packet_size(index)
+        size = self._base_packet_size(index)
+        if self._pkt_buf is None or self._pkt_cap < size:
+            self._pkt_buf = ctypes.create_string_buffer(size)
+            self._pkt_cap = size
         status = int(self._codec._lib.tc_movie_packet_base(
             self._movie, index, self._pkt_buf, self._pkt_cap, None))
         if status != TC_OK:
@@ -2084,7 +2285,7 @@ class ToposMovieFile:
                 f"tc_movie_packet_base({index}) 失败 [{status}]: "
                 f"{self._codec.last_error()}"
             )
-        return self._pkt_buf, need.value, need.value < full_need.value
+        return self._pkt_buf, size, size < full_size
 
     def packets_base_into_batch(self, start: int, count: int):
         """批量读取预览 packet；V7-B 每个槽只包含 embedded base。"""
@@ -2173,6 +2374,21 @@ class ToposMovieFile:
             raise ToposCodecError(f"tc_movie_packet_pts 失败 [{status}]")
         return int(pts.value), int(dur.value)
 
+    def iter_packet_buffers(
+        self, start: int, count: int,
+    ) -> Iterator[tuple[ctypes.Array, int]]:
+        """Read selected samples sequentially. Consume each buffer before advancing."""
+        if not getattr(self._codec, "_has_movie_packet_batch", False):
+            for index in range(start, start + count):
+                yield self.packet_into(index)
+            return
+        stop = start + count
+        for index in range(start, stop, 4):
+            arena, offsets, sizes = self.packets_into_batch(index, min(4, stop - index))
+            address = ctypes.addressof(arena)
+            for offset, size in zip(offsets, sizes):
+                yield (ctypes.c_char * size).from_address(address + offset), size
+
     def is_sync(self, index: int) -> bool:
         sync = ctypes.c_uint8(0)
         status = int(self._codec._lib.tc_movie_packet_sync(
@@ -2242,11 +2458,20 @@ class ToposMovieFile:
 
     def read_raw_meta(self) -> bytes:
         """读回 TRAW 开发元数据（RC1 trwm 原子；无 → ToposCodecError）。"""
+        payload = self.optional_raw_meta()
+        if payload is None:
+            raise ToposCodecError("文件无 trwm 原子")
+        return payload
+
+    def optional_raw_meta(self) -> Optional[bytes]:
+        """Only TC_ERR_STATE denotes a missing atom. Propagate all other errors."""
         rm = _CRawMeta()
         rm.struct_size = ctypes.sizeof(_CRawMeta)
         rm.abi_version = TOPOS_CODEC_ABI_VERSION
         status = int(self._codec._lib.tc_movie_read_raw_meta(
             self._movie, ctypes.byref(rm)))
+        if status == TC_ERR_STATE:
+            return None
         if status != TC_OK:
             raise ToposCodecError(
                 f"tc_movie_read_raw_meta 失败 [{status}]: "
@@ -2443,6 +2668,9 @@ class ToposMovieFile:
         if getattr(self, "_movie", None) is not None:
             self._codec._lib.tc_movie_close(self._movie)
             self._movie = None
+        if self._callback_file is not None:
+            self._callback_file.close()
+            self._callback_file = None
         if getattr(self, "_fd", -1) != -1:
             os.close(self._fd)
             self._fd = -1
@@ -2457,7 +2685,10 @@ class ToposMovieFile:
 class ToposMuxFile:
     """文件型 mux（write+seek_write 回调；finish 后自动关闭）。"""
 
-    def __init__(self, codec: "ToposCodec", path: str, config: _CMovieConfig) -> None:
+    def __init__(
+        self, codec: "ToposCodec", path: str, config: _CMovieConfig,
+        *, cache_writes: bool = True,
+    ) -> None:
         self._codec = codec
         self._fd = _open_binary(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
                                 0o644)
@@ -2480,6 +2711,15 @@ class ToposMuxFile:
         if status != TC_OK:
             os.close(self._fd)
             raise ToposCodecError(f"tc_mux_create 失败 [{status}]: {codec.last_error()}")
+        if not cache_writes and sys.platform == "darwin":
+            import fcntl
+
+            no_cache = getattr(fcntl, "F_NOCACHE", None)
+            if no_cache is not None:
+                try:
+                    fcntl.fcntl(self._fd, no_cache, 1)
+                except OSError as error:
+                    _LOG.debug("TOPOS mux will use cached writes: %s", error)
         # v1.6 追加轨索引基准：movie config reserved 槽位已声明主混音
         #（轨 0）时，首条 add_audio_track 落在 C 侧轨 1——返回值契约
         #（"返回后即可对该轨 index"，topos_codec.h）要求计数从 1 起
@@ -2487,8 +2727,14 @@ class ToposMuxFile:
 
     def _write_cb(self, _ctx: int, data: int, length: int) -> int:
         try:
-            chunk = ctypes.string_at(data, length)
-            return 0 if os.write(self._fd, chunk) == length else -14
+            # The native mux owns this buffer until the synchronous callback returns.
+            chunk = (ctypes.c_ubyte * length).from_address(data)
+            # AUD-32203：顺序写同样持实例锁——与 _seek_write_cb 的加锁
+            # 对称（此前注释声称"与顺序写共用实例锁互斥"但本侧从未
+            # acquire；Windows 的 lseek→write→恢复指针模拟期间，无锁的
+            # os.write 会移动共享 fd 偏移，插入其间导致数据写错偏移）。
+            with self._wlock:
+                return 0 if os.write(self._fd, chunk) == length else -14
         except OSError:
             return -14
 
@@ -2503,8 +2749,16 @@ class ToposMuxFile:
             return -14
 
     def add_packet(self, packet: bytes, pts: int, dur: int = 1) -> None:
+        self.add_packet_buffer(packet, len(packet), pts, dur)
+
+    def add_packet_buffer(
+        self, packet: bytes | ctypes.Array, size: int, pts: int, dur: int = 1,
+    ) -> None:
+        """Synchronously validate and write a packet from a caller-owned buffer."""
+        if not 0 <= size <= len(packet):
+            raise ValueError("Invalid TOPOS packet buffer length")
         status = int(self._codec._lib.tc_mux_add_packet(
-            self._mux, packet, len(packet), pts, dur))
+            self._mux, packet, size, pts, dur))
         if status != TC_OK:
             raise ToposCodecError(
                 f"tc_mux_add_packet 失败 [{status}]: {self._codec.last_error()}"
@@ -2801,7 +3055,7 @@ class ToposCodec:
             raise ToposCodecError(
                 "加载的 libtopos_codec 与绑定层不匹配（缺少必需符号）。"
                 "通常是 native 库早于 Python 代码构建，或发布包内 dylib 过旧；"
-                "请重新构建 native 库（bash native/topos_codec/run_tests.sh）"
+                "请重新构建 native 库（bash native/run_tests.sh）"
                 f"或更新发布包。缺失符号: {exc}"
             ) from exc
         self._warn_degraded_features()
@@ -2822,6 +3076,7 @@ class ToposCodec:
         ("_has_capabilities", "tc_query_capabilities"),
         ("_has_scalable_status", "tc_query_scalable_status"),
         ("_has_scalable_encoder", "tc_frame_encode_scalable"),
+        ("has_frame_workers", "tc_frame_encode_with_workers"),
         ("_has_decode_request", "tc_frame_decode_request"),
         ("_has_reduced_decode", "tc_frame_decode_reduced"),
         ("_has_decode_batch", "tc_frame_decode_batch"),
@@ -2972,12 +3227,13 @@ class ToposCodec:
 
     # —— R6：slice 并行线程数（进程级全局；常驻池的调度/回压旋钮） ——
     def slice_threads(self) -> int:
-        """当前 codec 常驻线程池上限（默认 min(ncpu, 16)；TOPOS_SLICE_THREADS 可覆盖）。"""
+        """当前 codec 常驻线程池上限（默认 min(ncpu, 16)，TOPOS_SLICE_THREADS 在 Windows 可设为 1..32，其他平台 1..16）。"""
         return int(self._lib.tc_dev_thread_count())
 
     def set_slice_threads(self, n: int) -> int:
-        """设置 codec 常驻线程池上限并返回生效值（钳位 1..16；M10-6 起池上界
-        从 8 提至 16，>8 仅在物理核充足的机器上有收益，默认建议不变）。
+        """设置 codec 常驻线程池上限并返回生效值。
+
+        实际上限由 DLL 决定。Windows 新版允许 32，其他平台为 16。
 
         R6 调度策略：导出等前台重负载建议满配（min(8, cpu)）；后台任务
         （渲染缓存等）建议 1 以避免与前台争抢。进程级全局设置——并发
@@ -3099,13 +3355,16 @@ class ToposCodec:
         config: _CFrameConfig,
         planes: List,
         stats_out: Optional[_CFrameStats] = None,
+        *,
+        workers: int = 0,
     ) -> bytes:
         """编码一帧。planes: [Y, U, V] 或 [Y, U, V, A]（uint16 LE，tight）。
 
         平面接受 bytes（零转换）或 C 连续小端 uint16 numpy 数组（零拷贝，
         阶段 3a——绕过 4K 每帧 ~14ms 的全平面 tobytes 拷贝）。
         输出缓冲按 packet_bound 分配；返回 frame packet 字节。
-        stats_out 可传入 _CFrameStats() 实例接收统计（通常用 encode_with_stats）。
+        stats_out 可传入 _CFrameStats() 实例接收统计（带统计的便捷封装
+        见 encode_frame）。workers 仅对本次编码生效，0 或旧库沿用进程策略。
         """
         if not 3 <= len(planes) <= TC_FRAME_MAX_PLANES:
             raise ToposCodecError(f"planes 数量 {len(planes)} 非法（3 或 4）")
@@ -3116,13 +3375,18 @@ class ToposCodec:
         cin.abi_version = TOPOS_CODEC_ABI_VERSION
         cin._keep = _fill_frame_input(cin, planes)  # tight
         st = _CFrameStats()
+        if not isinstance(workers, int) or not 0 <= workers <= 32:
+            raise ValueError("TOPOS workers must be in [0, 32]")
+        scoped = workers != 0 and self.has_frame_workers
+        encode = self._lib.tc_frame_encode_with_workers if scoped else self._lib.tc_frame_encode
+        extra = (workers,) if scoped else ()
         with self._enc_lock:
             out, cap = self._encode_scratch(need, input_bytes)
             status = int(
-                self._lib.tc_frame_encode(
+                encode(
                     ctypes.byref(config), ctypes.byref(cin),
                     out, ctypes.c_size_t(cap),
-                    ctypes.byref(st),
+                    ctypes.byref(st), *extra,
                 )
             )
             if status == TC_ERR_BUFFER_TOO_SMALL and cap < need:
@@ -3131,10 +3395,10 @@ class ToposCodec:
                 self._enc_buf_cap = need
                 out, cap = self._enc_buf, need
                 status = int(
-                    self._lib.tc_frame_encode(
+                    encode(
                         ctypes.byref(config), ctypes.byref(cin),
                         out, ctypes.c_size_t(cap),
-                        ctypes.byref(st),
+                        ctypes.byref(st), *extra,
                     )
                 )
             if status != TC_OK:
@@ -3217,10 +3481,12 @@ class ToposCodec:
             ctypes.memmove(ctypes.byref(stats_out), ctypes.byref(st), ctypes.sizeof(st))
         return pkt
 
-    def encode_frame(self, config: _CFrameConfig, planes: List[bytes]) -> "tuple[bytes, ToposFrameStats]":
+    def encode_frame(
+        self, config: _CFrameConfig, planes: List[bytes], *, workers: int = 0,
+    ) -> "tuple[bytes, ToposFrameStats]":
         """encode + 统计。"""
         st = _CFrameStats()
-        pkt = self.encode(config, planes, stats_out=st)
+        pkt = self.encode(config, planes, stats_out=st, workers=workers)
         return pkt, ToposFrameStats(
             packet_size=st.packet_size,
             color_payload_bytes=st.color_payload_bytes,
@@ -3305,6 +3571,31 @@ class ToposCodec:
         return _make_decode_request(
             mode, scale, target_size, quality, memory_type, flags)
 
+    def _tile_output_planes(
+        self, plane_sizes: List[tuple[int, int]]
+    ) -> List["ctypes.Array"]:
+        """C4：输出平面的 per-thread grow-only scratch 平铺（AUD-32204）。
+
+        各平面连续平铺于本线程 TLS scratch（无重叠；免逐帧全平面零填
+        分配——旧实现每帧 ctypes 数组 calloc 在 4K444 下 ~47.7MB，把纯
+        native ~22ms 的解码拖到 ~45ms）。返回视图共享 scratch：下一次
+        调用会覆盖同一段内存，调用方须在再次调用前物化（``bytes(...)``
+        自有拷贝，decode 族 API 的既有契约不变）。
+        """
+        need_elems = sum(w * h for (w, h) in plane_sizes)
+        tls = self._dec_tls
+        if getattr(tls, "scratch", None) is None or tls.elems < need_elems:
+            tls.scratch = (ctypes.c_uint16 * need_elems)()
+            tls.elems = need_elems
+        views: List["ctypes.Array"] = []
+        offset_elems = 0
+        for (w, h) in plane_sizes:
+            # 各平面连续平铺于本线程 scratch（无重叠；免逐帧零填）
+            views.append((ctypes.c_uint16 * (w * h)).from_buffer(
+                tls.scratch, offset_elems * 2))
+            offset_elems += w * h
+        return views
+
     def decode(self, packet: bytes) -> ToposFrame:
         """解码一帧（concealment 语义：坏 slice 填中性值，帧仍交付）。
 
@@ -3327,23 +3618,10 @@ class ToposCodec:
         if status != TC_OK:
             raise ToposCodecError(f"tc_frame_decode 失败 [{status}]: {self.last_error()}")
         out_ptrs = (ctypes.POINTER(ctypes.c_uint16) * TC_FRAME_MAX_PLANES)()
-        bufs: List[ctypes.Array] = []
-        widths = []
-        need_elems = sum(w * h for (w, h) in
-                         (self.plane_geometry(info, p) for p in range(info.plane_count)))
-        tls = self._dec_tls
-        if getattr(tls, "scratch", None) is None or tls.elems < need_elems:
-            tls.scratch = (ctypes.c_uint16 * need_elems)()
-            tls.elems = need_elems
-        offset_elems = 0
-        for p in range(info.plane_count):
-            w, h = self.plane_geometry(info, p)
-            widths.append((w, h))
-            # 各平面连续平铺于本线程 scratch（无重叠；免逐帧零填）
-            arr = (ctypes.c_uint16 * (w * h)).from_buffer(
-                tls.scratch, offset_elems * 2)
-            offset_elems += w * h
-            bufs.append(arr)
+        plane_sizes = [self.plane_geometry(info, p)
+                       for p in range(info.plane_count)]
+        bufs = self._tile_output_planes(plane_sizes)
+        for p, arr in enumerate(bufs):
             out_ptrs[p] = ctypes.cast(arr, ctypes.POINTER(ctypes.c_uint16))
         status = int(
             self._lib.tc_frame_decode(
@@ -3390,11 +3668,11 @@ class ToposCodec:
                 f"tc_frame_decode_reduced 查询失败 [{status}]: {self.last_error()}"
             )
         out_ptrs = (ctypes.POINTER(ctypes.c_uint16) * TC_FRAME_MAX_PLANES)()
-        bufs: List[ctypes.Array] = []
-        for p in range(info.plane_count):
-            w, h = self.plane_geometry(info, p)
-            arr = (ctypes.c_uint16 * (w * h))()
-            bufs.append(arr)
+        # AUD-32204：复用 C4 per-thread scratch（免逐帧全平面零填分配）
+        plane_sizes = [self.plane_geometry(info, p)
+                       for p in range(info.plane_count)]
+        bufs = self._tile_output_planes(plane_sizes)
+        for p, arr in enumerate(bufs):
             out_ptrs[p] = ctypes.cast(arr, ctypes.POINTER(ctypes.c_uint16))
         status = int(self._lib.tc_frame_decode_reduced(
             packet, ctypes.c_size_t(len(packet)), ctypes.c_int32(int(scale)),
@@ -3440,11 +3718,11 @@ class ToposCodec:
                 f"tc_frame_decode_request 查询失败 [{status}]: {self.last_error()}"
             )
         out_ptrs = (ctypes.POINTER(ctypes.c_uint16) * TC_FRAME_MAX_PLANES)()
-        bufs: List[ctypes.Array] = []
-        for p in range(info.plane_count):
-            w, h = self.plane_geometry(info, p)
-            arr = (ctypes.c_uint16 * (w * h))()
-            bufs.append(arr)
+        # AUD-32204：复用 C4 per-thread scratch（免逐帧全平面零填分配）
+        plane_sizes = [self.plane_geometry(info, p)
+                       for p in range(info.plane_count)]
+        bufs = self._tile_output_planes(plane_sizes)
+        for p, arr in enumerate(bufs):
             out_ptrs[p] = ctypes.cast(arr, ctypes.POINTER(ctypes.c_uint16))
         status = int(self._lib.tc_frame_decode_request(
             packet, ctypes.c_size_t(len(packet)), ctypes.byref(request),
@@ -3490,14 +3768,23 @@ class ToposCodec:
         # 输出平面：帧 × plane 扁平指针数组
         out_ptrs = (ctypes.POINTER(ctypes.c_uint16)
                     * (n * TC_FRAME_MAX_PLANES))()
-        bufs: List[List[ctypes.Array]] = []
+        # AUD-32204：批量路径同样复用 C4 per-thread scratch——按批总量
+        # 平铺（帧×平面连续无重叠），消除逐帧全平面零填分配；返回
+        # bytes 仍为自有拷贝，契约不变。
+        plane_sizes: List[tuple[int, int]] = []
         for i in range(n):
-            frame_bufs: List[ctypes.Array] = []
             for p in range(infos[i].plane_count):
-                w, h = self.plane_geometry(infos[i], p)
-                arr = (ctypes.c_uint16 * (w * h))()
+                plane_sizes.append(self.plane_geometry(infos[i], p))
+        tiled = self._tile_output_planes(plane_sizes)
+        bufs: List[List["ctypes.Array"]] = []
+        cursor = 0
+        for i in range(n):
+            frame_bufs: List["ctypes.Array"] = []
+            for _p in range(infos[i].plane_count):
+                arr = tiled[cursor]
+                cursor += 1
                 frame_bufs.append(arr)
-                out_ptrs[i * TC_FRAME_MAX_PLANES + p] = ctypes.cast(
+                out_ptrs[i * TC_FRAME_MAX_PLANES + _p] = ctypes.cast(
                     arr, ctypes.POINTER(ctypes.c_uint16))
             bufs.append(frame_bufs)
         status = int(self._lib.tc_frame_decode_batch(
@@ -3724,6 +4011,38 @@ class ToposCodec:
                 f"convert_yuv444_to_422 失败 [{status}]: {self.last_error()}")
         return [u_out, v_out]
 
+    def convert_yuv420p8_to_422p10(
+        self, planes: tuple[np.ndarray, ...], *, storage: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, ...] | None:
+        """Convert left-sited tight 4:2:0 planes, when supported by the library."""
+        import numpy as np
+
+        convert = getattr(self._lib, "tc_convert_yuv420p8_to_422p10", None)
+        if convert is None or not np.little_endian:
+            return None
+        y, u, v = planes
+        height, width = y.shape
+        chroma_shape = (height // 2, width // 2)
+        if (not 0 < width <= TC_CODEC_MAX_DIM or not 0 < height <= TC_CODEC_MAX_DIM
+                or width % 2 or height % 2 or u.shape != chroma_shape or v.shape != chroma_shape
+                or any(p.dtype != np.uint8 or not p.flags.c_contiguous for p in planes)):
+            raise ValueError("Expected tight, even-sized uint8 YUV 4:2:0 planes")
+        size = width * height
+        if storage is None:
+            storage = np.empty(2 * size, dtype=np.uint16)
+        elif (storage.shape != (2 * size,) or storage.dtype != np.uint16
+              or not storage.flags.c_contiguous or not storage.flags.writeable):
+            raise ValueError("Expected writable, tight uint16 YUV 4:2:2 storage")
+        output = (storage[:size].reshape(height, width),
+                  storage[size:size + size // 2].reshape(height, width // 2),
+                  storage[size + size // 2:].reshape(height, width // 2))
+        pointers = ctypes.c_void_p * 3
+        status = convert(width, height, pointers(*(p.ctypes.data for p in planes)),
+                         pointers(*(p.ctypes.data for p in output)))
+        if status != TC_OK:
+            raise ToposCodecError(f"tc_convert_yuv420p8_to_422p10 failed [{status}]: {self.last_error()}")
+        return output
+
     # —— 内部 ——
     def _configure_signatures(self) -> None:
         lib = self._lib
@@ -3808,6 +4127,10 @@ class ToposCodec:
             cfg_p, in_p, ctypes.c_void_p, ctypes.c_size_t,
             ctypes.POINTER(_CFrameStats),
         ]
+        self.has_frame_workers = hasattr(lib, "tc_frame_encode_with_workers")
+        if self.has_frame_workers:
+            lib.tc_frame_encode_with_workers.restype = ctypes.c_int32
+            lib.tc_frame_encode_with_workers.argtypes = [*lib.tc_frame_encode.argtypes, ctypes.c_uint32]
         self._has_scalable_encoder = hasattr(lib, "tc_frame_encode_scalable")
         if self._has_scalable_encoder:
             lib.tc_frame_encode_scalable.restype = ctypes.c_int32
@@ -4121,6 +4444,12 @@ class ToposCodec:
             lib.tc_convert_yuv444_to_422.argtypes = [
                 ctypes.POINTER(_CPlanar444To422Params),
             ]
+        if hasattr(lib, "tc_convert_yuv420p8_to_422p10"):
+            lib.tc_convert_yuv420p8_to_422p10.restype = ctypes.c_int32
+            lib.tc_convert_yuv420p8_to_422p10.argtypes = [
+                ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
 
     # —— MOV 容器（阶段 5）——
     def movie_config(
@@ -4165,6 +4494,27 @@ class ToposCodec:
         cfg.abi_version = TOPOS_CODEC_ABI_VERSION
         cfg.visible_width = width
         cfg.visible_height = height
+        # AUD-32201：数值域显式校验——ctypes 对 c_uint16/c_uint8/c_uint32
+        # 字段的越界赋值静默取模回绕（实测 70000→4464、300→44），回绕后
+        # 的值可落入 C 侧合法域并绕过 native 校验（codec.c 只查回绕后的
+        # 值），静默产出错误分辨率/画质的文件。与同函数既有 fail-fast
+        # 风格一致。
+        if not 1 <= width <= TC_CODEC_MAX_DIM:
+            raise ToposCodecError(
+                f"movie_config.width {width!r} 非法（1..{TC_CODEC_MAX_DIM}；"
+                f"超出域的值经 c_uint16 回绕后可落入合法域）")
+        if not 1 <= height <= TC_CODEC_MAX_DIM:
+            raise ToposCodecError(
+                f"movie_config.height {height!r} 非法（1..{TC_CODEC_MAX_DIM}；"
+                f"超出域的值经 c_uint16 回绕后可落入合法域）")
+        if not 0 <= qp <= TOPOS_QP_MAX:
+            raise ToposCodecError(
+                f"movie_config.qp {qp!r} 非法（0..{TOPOS_QP_MAX}；超出域的值"
+                f"经 c_uint8 回绕后可绕过 native 的 qp_base > TC_QP_MAX 检查）")
+        if not 1 <= timescale <= 0xFFFFFFFF:
+            raise ToposCodecError(
+                f"movie_config.timescale {timescale!r} 非法（1..2^32-1；"
+                f"负值经 c_uint32 回绕为巨大 u32）")
         # 复验 P1-07：非法 capability 参数显式抛错——此前未知 profile→3、
         # 未知 pixel format→0、非 10/12-bit→10 的静默降级会隐藏调用方 bug
         #（最小复现 11：(999,999,999) 被对拍成 (3,0,10)）。
@@ -4329,10 +4679,14 @@ class ParallelSequentialDecoder:
             raise ValueError("workers 必须 ≥ 1")
         self._workers = int(workers)
         self._codec = codec if codec is not None else ToposCodec()
-        self._owns_codec = codec is None
         self._threads = int(threads) if threads is not None else None
-        if threads is not None:
-            self._codec.set_slice_threads(int(threads))
+        # AUD-32205: set_slice_threads 是进程级全局旋钮——进入时记录原值，
+        # __exit__ 仅当本实例主动设置过时恢复，避免后台用途（如 threads=1）
+        # 结束后把池上限永久钉在低值、拖累后续前台解码。
+        self._prev_slice_threads: Optional[int] = None
+        if self._threads is not None:
+            self._prev_slice_threads = int(self._codec.slice_threads())
+            self._codec.set_slice_threads(self._threads)
         self._total: Optional[int] = None
 
     def __enter__(self) -> "ParallelSequentialDecoder":
@@ -4345,9 +4699,13 @@ class ParallelSequentialDecoder:
         return self
 
     def __exit__(self, *_exc) -> None:
-        # ToposCodec 为进程级常驻（无 close）；各 worker 内打开的
-        # ToposMovieFile 句柄已由 worker 函数 finally 自行释放
-        pass
+        # AUD-32205: 恢复 __init__ 主动改写的进程级 slice 线程数；
+        # 未主动设置（threads=None）则不动全局旋钮。ToposCodec 为进程级
+        # 常驻（无 close）；各 worker 内打开的 ToposMovieFile 句柄已由
+        # worker 函数 finally 自行释放。
+        if self._prev_slice_threads is not None:
+            self._codec.set_slice_threads(self._prev_slice_threads)
+            self._prev_slice_threads = None
 
     def __iter__(self):
         if self._total is None:
@@ -4355,30 +4713,40 @@ class ParallelSequentialDecoder:
         np = self._np
         workers = min(self._workers, self._total) if self._total else 1
         total = self._total
-        PREFETCH = 2  # 每路在飞令牌数（含正在解码的 1 帧）
+        # AUD-32205: 死代码的"每路 2 帧流水深度"常量已删除——令牌发放逻辑
+        # 实际是每路 1 帧在飞（主线程按产出序放行），该常量从未被使用。
 
         stop = object()
 
         def worker(wid: int, in_q: "_queue.Queue", out_q: "_queue.Queue") -> None:
-            movie = ToposMovieFile(self._codec, self._path)
-            # M10-4：每路独立 decoder context + 半池预算（向上取整）——tpool
-            # 按 id_base 把并发批次落到不相交 worker 区间，真正帧间并行
-            # threads//2 + 1：A 批取 worker [1, b]，B 批错开后取 [b+2, T]——
-            # 恰好覆盖全部 worker（budget=(T+1)//2 会让 T/2 号 worker 两批都落空）
-            budget = ((self._threads // 2) + 1) if (self._threads and workers > 1) else 0
-            dec = ToposDecoder(self._codec, max_slice_workers=budget)
+            # AUD-32202：movie/dec/lease 的构造全部纳入 try 范围——此前
+            # ToposMovieFile 构造失败（探测后文件被删/权限变化）、
+            # tc_decoder_create OOM 或 budget acquire 抛错时 worker 在
+            # try 块之前静默死亡、不发完成哨兵，主线程在 out_q.get() 上
+            # 永久挂起且已打开的 fd 不走清理。最外层兜底 + finally 统一
+            # 释放部分构造的资源。
+            movie: Optional[ToposMovieFile] = None
+            dec: Optional[ToposDecoder] = None
             lease = None
-            if getattr(self._codec, "_has_decoder_worker_budget", False):
-                from .decode_worker_budget import DECODE_WORKER_BUDGET
-
-                lease = DECODE_WORKER_BUDGET.acquire(
-                    f"parallel:{id(self)}:{wid}", requested=budget,
-                    role="export", capacity=(self._threads or self._codec.slice_threads()),
-                    apply=dec.set_max_slice_workers,
-                )
-            planes_buf: List = []
-            views = None
             try:
+                movie = ToposMovieFile(self._codec, self._path)
+                # M10-4：每路独立 decoder context + 半池预算（向上取整）
+                # ——tpool 按 id_base 把并发批次落到不相交 worker 区间，
+                # 真正帧间并行 threads//2 + 1：A 批取 worker [1, b]，B 批
+                # 错开后取 [b+2, T]——恰好覆盖全部 worker（budget=(T+1)//2
+                # 会让 T/2 号 worker 两批都落空）
+                budget = ((self._threads // 2) + 1) if (self._threads and workers > 1) else 0
+                dec = ToposDecoder(self._codec, max_slice_workers=budget)
+                if getattr(self._codec, "_has_decoder_worker_budget", False):
+                    from .decode_worker_budget import DECODE_WORKER_BUDGET
+
+                    lease = DECODE_WORKER_BUDGET.acquire(
+                        f"parallel:{id(self)}:{wid}", requested=budget,
+                        role="export", capacity=(self._threads or self._codec.slice_threads()),
+                        apply=dec.set_max_slice_workers,
+                    )
+                planes_buf: List = []
+                views = None
                 for idx in range(wid, total, workers):
                     tok = in_q.get()  # 流控令牌（等待主线程消费放行）
                     if tok is stop:
@@ -4396,13 +4764,15 @@ class ParallelSequentialDecoder:
                     planes = [pl.copy() for pl in planes_buf]  # 复用前必须物化
                     out_q.put((idx, planes))
                 out_q.put((None, None))  # 本路完成
-            except BaseException as e:  # 异常传给主线程
+            except BaseException as e:  # 异常传给主线程（含构造段）
                 out_q.put((None, e))
             finally:
-                dec.close()
+                if dec is not None:
+                    dec.close()
                 if lease is not None:
                     lease.release()
-                movie.close()
+                if movie is not None:
+                    movie.close()
 
         in_qs: List["_queue.Queue"] = [_queue.Queue() for _ in range(workers)]
         out_q: "_queue.Queue" = _queue.Queue()

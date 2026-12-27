@@ -20,7 +20,7 @@ Topos Codec is a native C11 codec and SDK for production-oriented media pipeline
 ## Why Topos
 
 - **One codec family across the pipeline** — proxies, edit intermediates, grading, VFX, image sequences, HDR and RAW are described by one capability model.
-- **High-precision working formats** — 10/12-bit video and image paths, 16-bit extensions, half-float image tiers, and CFA RAW at 12 or 16 bits.
+- **High-precision working formats** — 10/12-bit video and image paths, 16-bit extensions, HALF and TOPOS FLOAT image tiers, and CFA RAW at 12 or 16 bits.
 - **Deterministic output** — fixed-QP and sized modes, frozen golden vectors, explicit metadata, and stable error reporting make builds reproducible.
 - **Editing-friendly access** — intra tiers provide random frame access; the LP tier adds a small IP-2 micro-GOP for cache and preview workloads.
 - **Native performance** — C11 implementation, runtime-dispatched AVX2/NEON kernels, slice-parallel jobs and a bounded thread pool.
@@ -31,8 +31,9 @@ Topos Codec is a native C11 codec and SDK for production-oriented media pipeline
 
 ### Video (`.mov`)
 
-| Profile | Coding model | Precision / sampling | Typical use |
+| Tier | Coding model | Precision / sampling | Typical use |
 | --- | --- | --- | --- |
+| **Topos 422 Net Proxy** | Intra | 10-bit YUV 4:2:2 | Low-bandwidth review and network proxies |
 | **Topos 422 Proxy** | Intra | 10-bit YUV 4:2:2 | Offline proxies and remote editing |
 | **Topos 422 LT** | Intra | 10-bit YUV 4:2:2 | Lightweight intermediates and rough cuts |
 | **Topos 422** | Intra | 10-bit YUV 4:2:2 | General editing and render caches |
@@ -42,18 +43,19 @@ Topos Codec is a native C11 codec and SDK for production-oriented media pipeline
 | **Topos 422 LP** | IP-2 micro-GOP | 10-bit YUV 4:2:2, no alpha | Fast preview and transcode caches |
 | **Topos RAW** | Intra CFA | 12/16-bit Bayer phase planes, no alpha | RAW-to-RAW camera intermediates |
 
-Video profiles share the MOV container and in-band geometry, color, range, alpha and transfer metadata. Exact target rates, QP ranges and profile bytes are maintained in the [capability manifest](native/docs/capability_manifest.json) and [video whitepaper](Topos_Codec_Whitepaper.md).
+All video tiers use the MOV container. Estimate bitrate and storage in the [video whitepaper](Topos_Codec_Whitepaper.md#budget) and check supported formats in the [capability manifest](docs/capability_manifest.json).
 
 ### Still images (`.toos`)
 
 | Family | Available tiers | Encoded sample domain | Intended use |
 | --- | --- | --- | --- |
 | **Topos 422** | Low / Medium / High / Ultra | 10-bit YUV 4:2:2 | Review, image sequences and editorial caches |
-| **Topos 444** | High / Ultra | 10 or 12-bit GBR 4:4:4 | Compositing and high-fidelity image work |
-| **Topos float** | Low / Medium / High / Ultra | 16-bit half float | Linear HDR and compositing intermediates |
+| **Topos 444** | High / Ultra | 10-bit GBR 4:4:4 | Compositing and high-fidelity image work |
+| **Topos HALF** | Low / Medium / High / Ultra | 16-bit half float | Linear HDR and compositing intermediates |
+| **TOPOS FLOAT** | Proxy / LT / Standard / HQ / XQ | 10/12-bit companded GBR, optional lossless binary16 alpha | Scene-linear HDR, previews and compositing |
 | **Topos RAW** | 12-bit or 16-bit × 2:1 / 4:1 / 6:1 / 8:1 / 12:1 / 16:1 | CFA phase planes | Camera RAW image sequences and archives |
 
-The `.toos` format uses a TPIM envelope around the same frame coding core as video. It supports explicit alpha semantics, GBR pass-through, atomic file writes and sequence-oriented workflows. Float32 buffers can be supplied by applications at the API boundary; the currently encoded float tiers are half-float (`float16`). See the [image whitepaper](Topos_Image_Whitepaper.md) for the complete 22-tier registry.
+The [27 image presets](docs/image/capability_manifest.json) include four existing HALF tiers and five new TOPOS FLOAT tiers. Both decode to linear float16 planes. FLOAT uses lossy color companding with a range that includes negative values and highlights above 1.0. Check for [profile 5 support](docs/image/topos_image_file_spec_v0.md) before exchanging files with older readers. [Compare all five FLOAT tiers](Topos_Image_Whitepaper.md#example) on the same test pattern.
 
 ## Standard brand assets
 
@@ -100,6 +102,7 @@ ctest --test-dir build/release --output-on-failure
 Run the complete local gate, including sanitizers, conformance, fuzz replay, CLI paths and binding smoke tests:
 
 ```bash
+python3 -m pip install -e '.[dev]'
 bash native/run_tests.sh
 ```
 
@@ -108,13 +111,32 @@ bash native/run_tests.sh
 Build the native library first, then either point the bindings at it or copy it into the package:
 
 ```bash
-TOPOS_CODEC_LIB="$PWD/build/release/libtopos_codec.dylib" \
+TOPOS_CODEC_LIB="$PWD/build/release/topos_codec.dylib" \
   PYTHONPATH=python python3 native/examples/topos_roundtrip.py
 
 python3 -m pip install .
 ```
 
 On Linux use the generated `.so`; on Windows use the generated `.dll`. Bundled wheels are platform-specific and are built after the native library is available. See [docs/SDK.md](docs/SDK.md) for CMake, C, Python and packaging examples.
+
+### TOPOS FLOAT example
+
+Encode three scene-linear, little-endian binary16 planes in G, B, R order at the HQ tier.
+
+```bash
+build/release/toos encode scene.raw -o scene.toos --width 1920 --height 1080 --tier float-hq
+build/release/toos verify scene.toos --deep
+python3 -m pip install -e '.[preview]'
+```
+
+```python
+from topos_codec import ToposImageCodec
+
+planes, info, metadata = ToposImageCodec().decode_float("scene.toos", target_size=(960, 540))
+green, blue, red = planes[:3]
+```
+
+The `preview` extra installs OpenCV for software resizing. In C, use `tc_image_decode_float_prepared()` to get linear planes. The raw codes from `tc_image_decode()` require inverse mapping. See the [image SDK](docs/image/SDK.md).
 
 ### Inspect and measure
 

@@ -119,7 +119,7 @@ int main(void)
         (void)qo[0];
     }
 
-    /* —— 批 4：位深感知 ctx（bd16 exact_div 真除法 + f_clamp 外推；
+    /* —— 批 4：位深感知 ctx（bd16 wide_div + f_clamp 外推；
      * bd12 与 tc_quant_ctx_init 逐位一致） —— */
     {
         uint16_t qm[64];
@@ -136,15 +136,14 @@ int main(void)
                 MT_CHECK_EQ_U64(a.half[i], b.half[i]);
                 MT_CHECK_EQ_U64(a.dz[i], b.dz[i]);
             }
-            MT_CHECK_EQ_U64(b.exact_div, 0ull);
+            MT_CHECK_EQ_U64(b.wide_div, 0ull);
             MT_CHECK_EQ_I64(b.f_clamp, 0);
         }
 
-        /* bd16：exact_div=1 + f_clamp 按 (2^(bd-1)-1)/2047 等比外推；
-         * 量化逐系数 == 域钳位 + 真除法参考（fastdiv n 域外语义钉死） */
+        /* bd16 量化逐系数 == 宽域钳位 + 真除法参考。 */
         tc_quant_ctx w;
         tc_quant_ctx_init_bd(&w, qm, 31u, 16u);
-        MT_CHECK_EQ_U64(w.exact_div, 1ull);
+        MT_CHECK_EQ_U64(w.wide_div, 1ull);
         MT_CHECK_EQ_I64(w.f_clamp, ((int64_t)TC_TRANSFORM_MAX_ABS_F * 32767) / 2047);
         for (int t = 0; t < 2000; ++t) {
             int32_t F[64], q[64];

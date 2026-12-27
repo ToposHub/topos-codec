@@ -11,9 +11,11 @@
  * 5. 畸形域：flags 保留位非零 / lvl 模型 3 → MALFORMED（经 concealment）；
  *    表行清零 → 模型不可建 → concealment；截断包 → 非 OK。 */
 #include "bitstream/packet.h"
+#include "bitstream/slice_codec.h"
 #include "codec/codec.h"
 #include "common/crc32.h"
 #include "common/endian.h"
+#include "common/tpool.h"
 #include "image_synth.h"
 #include "mini_test.h"
 #include "topos_codec.h"
@@ -265,6 +267,131 @@ static void test_differential(void)
                                    0u, 8u, NULL, NULL, 0u));
 }
 
+static void test_uhd_slice_dispatch_order(void)
+{
+    enum { WIDTH = 3840, HEIGHT = 2160 };
+    const image_synth_cfg sc = {
+        .width = WIDTH, .height = HEIGHT, .bit_depth = 10u,
+        .kind = TC_SYNTH_MIXED, .seed = 0xC036u,
+    };
+    uint16_t *y = NULL, *u = NULL, *v = NULL, *a = NULL;
+    const int synth_rc = image_synth_alloc(&sc, 0, &y, &u, &v, &a);
+    MT_CHECK_EQ_I64(synth_rc, 0);
+    if (synth_rc != 0) { return; }
+
+    topos_frame_config cfg;
+    base_cfg(&cfg, WIDTH, HEIGHT, 8u);
+    cfg.bit_depth = 10u;
+    cfg.profile = 3u;
+    cfg.reserved[5] = 1u;  /* Deblock neighboring bands even after a CRC failure. */
+    cfg.slice_rows = 8u;
+    topos_frame_input in = {0};
+    in.struct_size = (uint32_t)sizeof(in);
+    in.abi_version = (uint32_t)TOPOS_CODEC_ABI_VERSION;
+    in.planes[0] = y;
+    in.planes[1] = u;
+    in.planes[2] = v;
+    uint8_t* packet = NULL;
+    size_t size = 0u;
+    const int32_t encoded = encode_to_buf(&cfg, &in, &packet, &size);
+    free(y); free(u); free(v); free(a);
+    MT_CHECK_EQ_I64(encoded, TC_OK);
+    if (encoded != TC_OK) { return; }
+
+    topos_packet_view view;
+    const int32_t scanned = tc_packet_parse_structure(packet, size, &view);
+    MT_CHECK_EQ_I64(scanned, TC_OK);
+    MT_CHECK(scanned != TC_OK || view.slice_count >= 32u);
+    if (scanned == TC_OK && view.slice_count >= 32u) {
+        MT_CHECK((view.fh.flags & 0x0004u) != 0u);
+        const uint32_t bad_slice = (uint32_t)view.slice_count - 1u;
+        packet[view.payloads[bad_slice] - packet] ^= 0x40u;
+
+        topos_frame_output serial_info, parallel_info;
+        uint16_t* serial[4];
+        uint16_t* parallel[4];
+        const int32_t old_threads = tc_dev_thread_count();
+        tc_dev_set_thread_count(1);
+        const int32_t serial_rc = decode_to_planes(packet, size, &serial_info, serial);
+        tc_dev_set_thread_count(16);
+        const int32_t parallel_rc = decode_to_planes(packet, size, &parallel_info, parallel);
+        tc_dev_set_thread_count(old_threads);
+        MT_CHECK_EQ_I64(serial_rc, TC_WARN_CONCEALED);
+        MT_CHECK_EQ_I64(parallel_rc, TC_WARN_CONCEALED);
+        if (serial_rc == TC_WARN_CONCEALED && parallel_rc == TC_WARN_CONCEALED) {
+            MT_CHECK_EQ_U64(parallel_info.concealed_slices, 1u);
+            MT_CHECK_EQ_U64(parallel_info.slice_count, serial_info.slice_count);
+            MT_CHECK_EQ_U64(parallel_info.slice_status[bad_slice], TC_FRAME_SLICE_CONCEALED);
+            MT_CHECK(memcmp(serial_info.slice_status, parallel_info.slice_status,
+                            view.slice_count * sizeof(serial_info.slice_status[0])) == 0);
+            for (uint32_t i = 0u; i < 3u; ++i) {
+                const size_t width = i == 0u ? WIDTH : WIDTH / 2u;
+                MT_CHECK(memcmp(serial[i], parallel[i], width * HEIGHT * sizeof(uint16_t)) == 0);
+            }
+        }
+        free_planes(serial);
+        free_planes(parallel);
+    }
+    free(packet);
+}
+
+static int32_t check_dc_only_mask(void* ctx, uint32_t block_index,
+                                  const int32_t q[64], uint32_t rowmask)
+{
+    uint32_t* seen = (uint32_t*)ctx;
+    /* Each luma block row is flat, then horizontal AC, then flat again. */
+    MT_CHECK_EQ_U64(rowmask, block_index % 3u == 1u ? 1u : 0u);
+    if (rowmask == 0u) {
+        for (uint32_t i = 1u; i < 64u; ++i) { MT_CHECK_EQ_I64(q[i], 0); }
+    }
+    ++*seen;
+    return TC_OK;
+}
+
+static void test_dc_only_mask(void)
+{
+    enum { WIDTH = 22, HEIGHT = 11 };
+    uint16_t y[WIDTH * HEIGHT];
+    uint16_t chroma[(WIDTH / 2) * HEIGHT];
+    for (uint32_t i = 0u; i < WIDTH * HEIGHT; ++i) {
+        const uint32_t x = i % WIDTH;
+        y[i] = (uint16_t)(x < 8u || x >= 16u ? 160u : x * 60u);
+    }
+    for (uint32_t i = 0u; i < (WIDTH / 2) * HEIGHT; ++i) {
+        chroma[i] = 512u;
+    }
+
+    topos_frame_config cfg;
+    base_cfg(&cfg, WIDTH, HEIGHT, 8u);
+    cfg.bit_depth = 10u;
+    topos_frame_input in = {0};
+    in.struct_size = (uint32_t)sizeof(in);
+    in.abi_version = (uint32_t)TOPOS_CODEC_ABI_VERSION;
+    in.planes[0] = y;
+    in.planes[1] = chroma;
+    in.planes[2] = chroma;
+
+    uint8_t* packet = NULL;
+    size_t size = 0u;
+    const int32_t encoded = encode_to_buf(&cfg, &in, &packet, &size);
+    MT_CHECK_EQ_I64(encoded, TC_OK);
+    if (encoded != TC_OK) { return; }
+
+    topos_packet_view view;
+    const int32_t scanned = tc_packet_scan(packet, size, &view);
+    MT_CHECK_EQ_I64(scanned, TC_OK);
+    if (scanned == TC_OK) {
+        uint32_t seen = 0u;
+        for (uint16_t i = 0u; i < view.slice_count && view.slices[i].plane == 0u; ++i) {
+            MT_CHECK_EQ_I64(tc_color_slice_decode_stream(
+                &view.fh, &view.slices[i], view.payloads[i], view.slices[i].slice_payload_size,
+                check_dc_only_mask, &seen, NULL), TC_OK);
+        }
+        MT_CHECK_EQ_U64(seen, 6u);
+    }
+    free(packet);
+}
+
 /* ---------- 3. 确定性 ---------- */
 
 static void test_determinism(void)
@@ -291,7 +418,39 @@ static void test_determinism(void)
     size_t s1 = 0u, s2 = 0u;
     MT_CHECK(encode_to_buf(&c, &in, &p1, &s1) == TC_OK);
     MT_CHECK(encode_to_buf(&c, &in, &p2, &s2) == TC_OK);
-    MT_CHECK(s1 == s2 && memcmp(p1, p2, s1) == 0);
+    MT_CHECK(p1 != NULL && p2 != NULL && s1 == s2 && memcmp(p1, p2, s1) == 0);
+    /* Direct encoding accumulates the R2 contexts while quantizing.
+     * A fixed-QP sized encode rebuilds them from cached coefficients. Check
+     * the actual packet, including model choice, tails and slice CRCs. */
+    const uint8_t qps[] = { 0u, 24u, 52u, 88u };
+    const size_t cap = tc_frame_packet_bound(&c);
+    for (size_t i = 0; i < sizeof(qps) / sizeof(qps[0]); ++i) {
+        c.qp_base = qps[i];
+        topos_frame_stats direct = {0}, sized = {0};
+        uint8_t used = 0u;
+        if (p1 == NULL || p2 == NULL) { break; }
+        const int32_t rc = tc_frame_encode(&c, &in, p1, cap, &direct);
+        MT_CHECK_EQ_I64(rc, TC_OK);
+        if (rc != TC_OK) { continue; }
+        const int32_t result = tc_frame_encode_sized(&c, &in,
+            (uint32_t)direct.packet_size, c.qp_base, c.qp_base, &used, p2, cap, &sized);
+        MT_CHECK_EQ_I64(result, TC_OK);
+        MT_CHECK_EQ_U64(used, c.qp_base);
+        MT_CHECK_EQ_U64(direct.packet_size, sized.packet_size);
+        MT_CHECK(result == TC_OK && memcmp(p1, p2, direct.packet_size) == 0);
+        const int32_t original = tc_dev_thread_count();
+        const uint32_t budgets[] = { 1u, 32u, 0u };
+        for (size_t j = 0; j < sizeof(budgets) / sizeof(budgets[0]); ++j) {
+            topos_frame_stats local = {0};
+            MT_CHECK_EQ_I64(tc_frame_encode_with_workers(
+                &c, &in, p2, cap, &local, budgets[j]), TC_OK);
+            MT_CHECK_EQ_U64(local.packet_size, direct.packet_size);
+            MT_CHECK(memcmp(p1, p2, direct.packet_size) == 0);
+            MT_CHECK_EQ_I64(tc_dev_thread_count(), original);
+        }
+        MT_CHECK_EQ_I64(tc_frame_encode_with_workers(
+            &c, &in, p2, cap, NULL, 33u), TC_ERR_INVALID_ARGUMENT);
+    }
     free(p1);
     free(p2);
     free(y);
@@ -429,6 +588,8 @@ int main(void)
 {
     test_selection_domain();
     test_differential();
+    test_uhd_slice_dispatch_order();
+    test_dc_only_mask();
     test_determinism();
     test_size_properties();
     test_malformed_domain();

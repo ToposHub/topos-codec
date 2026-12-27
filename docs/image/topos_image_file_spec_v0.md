@@ -5,8 +5,8 @@
 关联文档：
 - 计划输入：`docs/Topos Image（TPIC）静态图像格式与序列管线开发计划书.txt`
 - 决策记录：`docs/image/ADR-I001-stage0-decisions.md`
-- 内层 codec 规范：`docs/codec/bitstream_spec_v1.md` / `bitstream_spec_v2.md`
-- codec 能力真相源：`docs/codec/capability_manifest.json`
+- 内层 codec 规范：`docs/bitstream_spec_v1.md` / `bitstream_spec_v2.md`
+- codec 能力真相源：`docs/capability_manifest.json`
 
 ---
 
@@ -95,7 +95,7 @@
 | 4 | 2 | idsc_version_major | u16 | = 1 |
 | 6 | 2 | idsc_version_minor | u16 | = 0 |
 | 8 | 4 | idsc_size | u32 | = 128 |
-| 12 | 4 | flags | u32 | bit0 = orientation_normalized；其余必须 0 |
+| 12 | 4 | flags | u32 | bit0 = orientation_normalized，bit1 = float_highlights（仅 FLOAT，见 §16.2），其余必须 0 |
 | 16 | 4 | display_x_min | i32 | display window（含端点，闭区间） |
 | 20 | 4 | display_y_min | i32 | |
 | 24 | 4 | display_x_max | i32 | ≥ display_x_min |
@@ -109,7 +109,7 @@
 | 56 | 4 | pixel_aspect_den | u32 | ≥ 1 |
 | 60 | 1 | channel_model | u8 | 0 = RGB/GBR，1 = YUV，2 = GRAY；其余 reserved |
 | 61 | 1 | channel_count | u8 | 3 或 4（含 Alpha 时为 4） |
-| 62 | 1 | sample_kind | u8 | 0 = UINT；1 = HALF（2026-09-19 激活，§15；仅 image_profile 4）；2（FLOAT）reserved，v1 拒绝 |
+| 62 | 1 | sample_kind | u8 | 0 = UINT；1 = HALF（2026-09-19 激活，§15；仅 image_profile 4）；2 = FLOAT（§16，仅 image_profile 5） |
 | 63 | 1 | valid_bit_depth | u8 | ∈ {8,10,12,16}（16 = TRAW linear 归档（批 4）/ HALF 容器满域（§15））；≤ container_bit_depth |
 | 64 | 1 | container_bit_depth | u8 | ∈ {10,12,16} |
 | 65 | 1 | storage_layout | u8 | 1 = planar；0/其他 reserved，v1 拒绝 |
@@ -122,7 +122,7 @@
 | 72 | 1 | codec_id | u8 | 0 = TPIC elementary；其余 reserved，v1 拒绝 |
 | 73 | 1 | payload_major | u8 | 必须等于内层 packet version_major（接受域随 codec 版本机：V1..V8，见 §14） |
 | 74 | 1 | payload_minor | u8 | 必须等于内层 packet version_minor |
-| 75 | 1 | image_profile | u8 | 0 = Image Preview，1 = Image HQ，2 = Image XQ；3 = Image RAW（TRAW，2026-09-13 改派）；4 = Image HF（HALF，2026-09-19 激活，§15）；5+ reserved，v1 拒绝 |
+| 75 | 1 | image_profile | u8 | 0 = Image Preview，1 = Image HQ，2 = Image XQ；3 = Image RAW（TRAW，2026-09-13 改派）；4 = Image HF（HALF，2026-09-19 激活，§15）；5 = TOPOS FLOAT（§16），6+ reserved，v1 拒绝 |
 | 76 | 1 | codec_profile | u8 | 内层 TPIC profile（3/5/6/7），必须与内层一致 |
 | 77 | 1 | pixel_format | u8 | 内层 pixel_format（0/1/2/3），必须与内层一致 |
 | 78 | 1 | color_primaries | u8 | CICP/H.273 枚举，与内层一致 |
@@ -150,7 +150,7 @@
 1. `data window 宽高 == fh.visible_width/visible_height`（逐项：`data_x_max-data_x_min+1 == visible_width`，`data_y_max-data_y_min+1 == visible_height`）；
 2. `display window ⊇ data window`；
 3. `fh.pixel_format == IDSC.pixel_format`；
-4. `fh.bit_depth == IDSC.valid_bit_depth`（UINT 与 HALF 同规则——HALF 恒为 16）；
+4. `fh.bit_depth == IDSC.valid_bit_depth`（HALF 恒为 16，FLOAT 为 10 或 12）；
 5. `fh.profile == IDSC.codec_profile`；
 6. `fh.alpha_mode == IDSC.alpha_mode` 且 `fh.alpha_bit_depth == IDSC.alpha_bit_depth` 且 `fh.flags bit0（premultiplied）与 alpha_presence==2 一致`；
 7. `fh.color_range/primaries/transfer/matrix/chroma_siting == IDSC 对应字段`；
@@ -195,12 +195,13 @@ channel_model ↔ pixel_format 映射：`pixel_format∈{0,1}` → channel_model
 | 2 | Image XQ | pf=2 GBR（profile 5/6），12-bit | 高精度整数中间片 | v1 可写可读（codec 上游已过门禁） |
 | 3 | Image RAW | pf=3 CFA（profile 7），12/16-bit | TRAW 制作/归档（2026-09-13 改派，原 Lossless 档移除） | v1 可写可读 |
 | 4 | Image HF | pf=2 GBR（profile 5），16-bit half（§15） | HDR 线性合成中间件/精确缓存（2026-09-19 激活） | v1 可写可读 |
+| 5 | TOPOS FLOAT | pf=2 GBR（profile 5），10/12-bit 压扩码值（§16） | 场景线性有损中间片 | v1 可写可读 |
 
-图片 Profile 名称与 codec Profile（3/5/6/7）一一映射但**不得**互相替代：名称冻结，不得复用 codec 名称掩盖像素/质量语义差异。
+图片 Profile 和 codec Profile 属于不同的命名空间。读端需要结合 IDSC 的 sample_kind 和 image_profile 判定像素语义。
 
 ### 9.2 明确非 v1 能力（读写端必须拒绝或报 unsupported）
 
-FLOAT（32-bit）像素、tile/ROI 随机解码、mipmap、多图（primary_image_index≠0）、任意 AOV/多层/deep、浏览器原生解码。（HALF 已于 2026-09-19 激活，见 §15。）
+直接存储 IEEE binary32 像素、tile/ROI 随机解码、mipmap、多图（primary_image_index≠0）、任意 AOV/多层/deep、浏览器原生解码。（HALF 已于 2026-09-19 激活，见 §15。）
 
 ### 9.3 compatibility_flags（preamble，提示位，非权威）
 
@@ -292,7 +293,7 @@ bit0 = writer 支持 Image HQ（GBR 10）；bit1 = 支持 Image XQ（GBR 12）�
 ### 15.2 与 codec/容器的交叉规则（native 强制）
 
 - **唯一组合**：image_profile=4（Image HF）⇔ sample_kind=HALF ⇔ pf=2（GBR 4:4:4）⇔ bd=16 ⇔ codec profile 5；channel_model=RGB、subsampling=0、valid=container=16；transfer 冻结 linear（=8）。双向校验：UINT 流携带 profile 4、或 HALF 流携带其他 profile → `TC_IMG_ERR_CHUNK_CONFLICT`；
-- **旧读端兼容**：sample_kind=2+（FLOAT 等仍 reserved）→ `UNSUPPORTED_VERSION`；老二进制对 sample_kind=1 同样按 reserved 干净拒绝，不存在误读路径（枚举激活沿 §6 既有 reserved 值语义，无版本字段变更）；
+- **旧读端兼容**：sample_kind≥3（reserved）→ `UNSUPPORTED_VERSION`；老二进制对 sample_kind=1 同样按 reserved 干净拒绝，不存在误读路径（枚举激活沿 §6 既有 reserved 值语义，无版本字段变更）；
 - **Alpha**：仅 mode 1（无损 16-bit）；alpha 平面样本同为 half 码值（负值/HDR>1 合法，无 [0,1] 钳制约定）。mode 2（近似 8/10/12）的码值误差上界语义对 half 域无定义 → 拒绝；
 - **color_range/matrix 对 HALF 无数值语义**：half 码值的解释**仅**由 §15.1 映射给出；range 字段随内层帧头镜像保留（GBR 默认），消费端不得对 HALF 平面施加 range 缩放。
 
@@ -324,3 +325,131 @@ bit0 = writer 支持 Image HQ（GBR 10）；bit1 = 支持 Image XQ（GBR 12）�
 - C：`tc_image_half_to_codes` / `tc_image_codes_to_half`（批量、可原地、与标量参考逐位一致）；
 - Python：`topos_image_binding.half_bits_to_codes` / `codes_to_half_bits`（numpy 向量实现，与 native 全 65536 域逐位一致，测试互钉）；`ToposImageCodec.decode_float()` 解码 HALF 文件为 float16 平面（UINT 文件显式拒绝——样本域不混用）；
 - 编码侧：`ToposImageSequenceEncoder` pix_fmt `gbrph16le` / `topos_gbraph16a16`（float 输入直通，无 [0,1] 契约；整数输入显式拒绝）。
+
+
+## 16. TOPOS FLOAT 场景线性中间片
+
+### 16.1 输入与文件语义
+
+编码接口接收场景线性 RGB。普通显示信号须先按来源传递函数线性化一次。
+RAW 显影和浮点源可直接提供线性数据，用户无需手动应用相机 Log 曲线。
+各通道独立，允许负值和超过 1 的高光。源素材中已经裁掉的细节无法恢复。
+格式面向剪辑、调色和中间渲染，采用有损压缩。部分低幅度值会合并，
+极端高光和负值的相对误差可能高于中间调。
+
+- IDSC 的 `sample_kind=2` 和 `image_profile=5` 必须同时成立。
+  TPIC 使用 profile 5、pf=2、GBR 4:4:4，三个全分辨率颜色平面和可选的第四个 Alpha 平面。
+  `valid_bit_depth=container_bit_depth` 为 10 或 12，描述颜色码值位数。
+- 色彩字段为 full range (1)、linear (8)、identity (0)、无色度定位 (0)。
+  原色可为 BT.709 (1)、BT.2020 (9)、Display P3 (12)。
+  这些标签描述逆映射后的样本。读端必须先逆映射，再做调色、曝光、插值或缩放。
+- TMET 的 tier_id 为 0，label 记录预设全名。解码只依赖 IDSC 与 TPIC。
+  所有预设使用平坦量化矩阵 0，默认 rANS2，关闭色度专用 AQ。
+  FLOAT 默认每片 16 个块行，达到 3840 × 2160 像素总量时改为 4 个块行。
+  为让含 Alpha 的四平面总片数不超过 512，若单平面超过 128 片则逐次倍增块行数。
+  显式指定的分片参数优先。分片只影响新编码的文件，解码按文件记录的布局进行。
+  采用固定 QP，文件大小随内容变化。
+
+| 预设 | CLI / Python ID | 码深 | QP | 对应视频用途 |
+|---|---|---:|---:|---|
+| TOPOS FLOAT Proxy | float-proxy | 10 | 76 | 422 Proxy |
+| TOPOS FLOAT LT | float-lt | 10 | 72 | 422 LT |
+| TOPOS FLOAT（浮点默认） | float-standard | 12 | 72 | 422 |
+| TOPOS FLOAT HQ | float-hq | 12 | 67 | 422 HQ |
+| TOPOS FLOAT XQ | float-xq | 12 | 64 | 4444 |
+
+对应关系描述使用场景，不保证等码率或逐帧等画质。五档均保持完整的 RGB 空间采样。
+
+### 16.2 确定性压扩映射
+
+先将 binary32 输入以最近偶数舍入到 binary16。拒绝 NaN、Inf 和转为 binary16 后的溢出。
+保留符号位，令 m 为 binary16 的低 15 位无符号整数。正负零共用同一码值。
+原始曲线（IDSC flags 的 bit1 为 0）按符号选择下列锚点，各行对应 m=0, 1024, 2048, …, 30720, 31743。
+末段跨度为 1023，其余段跨度为 1024。
+
+```text
++ 161 163 165 167 170 174 181 192 207 228 257 300 360 443 556 700
+  784 837 873 900 921 938 950 961 971 980 988 996 1003 1010 1017 1023
+- 161 159 157 155 153 149 145 139 131 121 109 96 84 73 64 56
+  49 43 38 34 30 26 23 20 17 14 11 8 6 4 2 0
+```
+
+新写入的 FLOAT 将 IDSC flags 的 bit1 置为 1。负值和正向 0 至 2 的锚点保持原样。
+从正向 m=16384（线性值 2）开始，用下表替换原始曲线的剩余部分。
+每行首列为 m，随后各列给出对应的 10 位码值。
+
+| m 的取值 | 线性值 | 10 位码值 |
+|---|---|---|
+| 16384 至 17152，步长 256 | 2、2.5、3、3.5 | 784、801、816、830 |
+| 17408 至 18176，步长 256 | 4、5、6、7 | 842、856、868、879 |
+| 18432 至 19200，步长 256 | 8、10、12、14 | 888、897、905、912 |
+| 19456 至 23552，步长 1024 | 16、32、64、128、256 | 918、939、956、968、979 |
+| 24576 至 30720，步长 1024 | 512、1024、2048、4096、8192、16384、32768 | 987、994、1000、1006、1011、1015、1019 |
+| 31743 | 65504 | 1023 |
+
+两种曲线的 10 位映射直接使用表值。12 位将各项乘 4，并将正向最后一个锚点设为 4095。
+每段在 m 和码值间线性插值，正反向都舍入到最近整数，恰好一半时向更大幅值取整。
+例如，10 位码 161 对应零，700 对应 1，784 对应 2。线性值 64 在原始曲线对应 938，在新曲线对应 956。
+逆映射时先以零码分正负，再以同样规则交换自变量与因变量，组合出 binary16 位模式。
+所有合法码都对应有限值。此映射存在于视频变换与量化之外，不改变整数 TPIC 的定义。
+
+新曲线给线性值 2 至 16 增加 18 个 10 位码级，16 至 256 各档的步长保持不变。
+代价是 256 以上的极亮值量化更粗。位深、QP、Alpha 表示和文件头长度保持不变。
+压缩后体积随画面变化。每帧解码和预览按本帧 IDSC 选择曲线，旧版读端遇到新标志会拒绝读取。
+
+### 16.3 可选的全分辨率 Alpha
+
+五档都可选用独立的线性覆盖率平面。无透明通道时只有三个平面，Alpha 字段均为零。
+有透明通道时，`alpha_presence` 为 1（straight）或 2（premultiplied），
+`alpha_mode=1`、`alpha_bit_depth=16`、`alpha_max_abs_err=0`。
+覆盖率必须是 [0,1] 内的有限数。binary32 输入先检查范围，再舍入到 binary16。
+Alpha 不经过 RGB 曲线、量化或子采样，逐位保存 binary16（包括负零）。
+RGB 仍按所选档位有损压缩。透明处的 RGB 同样参与编码，编解码器不自动乘除 Alpha。
+
+默认 V7-R2 使用[紧凑 Alpha 分片](../bitstream_spec_v7r2_ctx.md#8-紧凑-alpha-分片)。
+重复行、纯色块、黑白遮罩、连续渐变与高熵块按内容选择表示方式。
+相同 RGB 的编码参数不受 Alpha 影响。透明度接近随机噪声时，体积可显著增加，
+编码器不会为了满足预算而自动降低 Alpha 精度。旧版读端会拒绝新分片。
+其他支持的熵模式可用原有 Rice 无损 Alpha，解码结果相同。
+
+### 16.4 实现与验证
+
+- C 接口 `tc_image_packed_to_float_codes` 读取交错 RGB/BGR binary16 或 binary32，
+  输出 G、B、R。`tc_image_rgba_to_float_codes` 接收 RGBA/BGRA，额外输出 A。
+  `tc_image_decode_float_prepared` 直接解出线性平面。平面接口 `tc_image_half_to_float_codes` 和
+  `tc_image_float_codes_to_half` 使用新曲线，支持原地转换。失败时丢弃输出缓冲区。
+  从文件取得原始码值后，用 `tc_image_float_planes_to_half_ex` 传入探测到的 IDSC flags。
+  `tc_image_derive_idsc` 默认标记新编码的 FLOAT。直接封装旧载荷时须保留原始曲线标志。
+- `tc_image_half_to_sdr_bgr` 仅用于同色域、无需信号转换的线性全范围视频交付。
+  它读取三个有限 binary16 平面，一次写入交错的 8 或 16 位 BGR，
+  保留量化前的正峰值供裁剪告警。它不执行 OETF，也不适用于 HDR 或浮点交付。
+- Python 的 `decode_float()` 和媒体源交付线性 float16 平面，底层 `decode()`
+  保留码值供诊断。缩略图使用线性域缩放。CLI 的 `toos encode --tier float-standard`
+  以及 `toos decode` 使用小端 binary16 的 G、B、R 平面。
+  添加 `--alpha-mode 1` 时按 G、B、R、A 提交。预乘源另传 `--alpha-premultiplied`。
+- `test_float_map` 穷举有限 binary16 与所有合法码，比较标量和运行时加速实现。
+  `tests/media/test_topos_companded_float.py` 以奇数宽高和曝光阶梯验证五代转码。
+  `scripts/verify_topos_image_matrix.py` 配合 `--cli` 可验证同预设的应用与 CLI 文件逐字节一致。
+
+### 16.5 时间线预览与交付
+
+预览倍率作用于时间线画布。3840 × 2160 的序列放在 1920 × 1080 时间线上，
+选择半分辨率时，目标是 960 × 540。全分辨率预览和最终交付均从原始分辨率解码，
+交付按导出配置另做尺寸转换。预览设置不写入源文件，也不增加预览层。
+
+- `tc_image_decode_float_preview_prepared` 接受宽高同时精确整除 2、4、8 的
+  目标，支持无需去块且分片布局匹配的 V1、V2 和 V7-R2。解码器逐带逆映射，
+  在线性光域进行面积平均，直接写入缩小后的 binary16 G、B、R 和可选 A。
+  仍需读取压缩包、消费熵码并校验分片。每个解码器复用最多 32 MiB 的分带缓存。
+- 直通 Alpha 先将线性颜色按覆盖率加权，滤波后除以新覆盖率。预乘输入保持预乘。
+  完全透明的输入不向邻域贡献颜色。保留负值和大于 1 的高光。
+- Python `decode_preview` 和 `decode_samples` 的 `decode_mode` 为
+  `linear_native_1_2`、`linear_native_1_4` 或 `linear_native_1_8`。
+  缺少新符号、其他比例或原生接口返回 `TC_ERR_UNSUPPORTED_PROFILE` 时，
+  先完整解码再做线性面积滤波，标记为 `linear_resize`。损坏和内存错误继续上报。
+  `tc_image_decode_preview` 对 FLOAT 码字的直接缩小仍会拒绝。
+- Edit 的 GPU 序列预览优先使用与画布像素边界对齐的原生比例。
+  非整数比例、画布形状不同或旧库可在上传后由 GPU 计算覆盖面积，单轴最大
+  缩小 16 倍。超过范围且无法分段对齐时由 CPU 完成面积滤波。
+  开发对照开关 `TOPOS_EDIT_FLOAT_PREVIEW=auto|native|gl` 仅作用于预览。
+  时间线交付独立打开源序列，按实际帧号全幅解码，不复用预览帧。

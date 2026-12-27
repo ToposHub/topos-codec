@@ -15,6 +15,7 @@
 #include "../bitstream/frame_header.h"
 #include "../bitstream/packet.h"
 #include "../bitstream/slice_codec.h"
+#include "../codec/compact_alpha.h"
 #include "topos_codec.h"
 
 #define INSPECT_MAX_BYTES (TC_MAX_PACKET_SIZE + 1u)
@@ -80,6 +81,22 @@ static int inspect_v8(const uint8_t* data, size_t n)
     printf("summary: tiles %u  crc_bad %u  symbols: n/a (v8 decode batch 3)\n",
            (unsigned)view.tile_count, (unsigned)crc_bad);
     return crc_bad != 0u ? 1 : 0;
+}
+
+/* Reconstruct every group and validate exact exhaustion, keeping only
+ * the two predictor rows and a single scaled output sample. */
+static int32_t inspect_compact_alpha(const topos_frame_header* fh,
+                                     const topos_slice_header* sh,
+                                     const uint8_t* payload)
+{
+    const size_t width = fh->plane_coded_w[3];
+    uint16_t* rows = tc_alloc(2u * width * sizeof(*rows));
+    if (!rows) { return TC_ERR_OUT_OF_MEMORY; }
+    uint16_t sample;
+    int32_t rc = tc_compact_alpha_decode(payload, sh, fh, rows, rows + width,
+                                          &sample, 1u, 1u, 1u);
+    tc_free(rows);
+    return rc;
 }
 
 int main(int argc, char** argv)
@@ -165,7 +182,9 @@ int main(int argc, char** argv)
         }
         if (decode_symbols) {
             int32_t src;
-            if (sh->plane == 3u) {
+            if (sh->plane == 3u && fh->alpha_mode != 0u && sh->k3 == 1u) {
+                src = inspect_compact_alpha(fh, sh, view.payloads[i]);
+            } else if (sh->plane == 3u && fh->alpha_mode != 0u) {
                 src = tc_alpha_slice_decode(fh, sh, view.payloads[i],
                                             (size_t)sh->slice_payload_size, NULL, 0u, NULL);
             } else {

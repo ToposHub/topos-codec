@@ -29,9 +29,28 @@ INSPECT_CANDIDATES = [
     REPO / "native/build/release/Release/topos_inspect.exe",
     # VS 多配置生成器的工具链命名目录（win-msvc/win-release-zig 等）
     *sorted((REPO / "native/build").glob("*/Release/topos_inspect.exe")),
+    # W01：Ninja/zig 单配置目录把 exe 直接放在 build/win-release-*/ 下。
+    # 关键：CLI 必须与**实际加载的 DLL 同目录**——字母序会选中旧构建的
+    # inspector（zig8 缺 H1 sRGB tag=13 支持，把合法 V8 包判 malformed，
+    # 本文件首跑实案）。与 topos_binding.resolve_topos_codec_library 同源。
 ]
+try:  # 解析失败（库未构建）时保留静态候选，由 exists() 断言给出可读错误
+    from topos_codec.topos_binding import resolve_topos_codec_library
+    _r = resolve_topos_codec_library()
+    if _r.status == "ok" and _r.library_path:
+        INSPECT_CANDIDATES.insert(
+            0, Path(_r.library_path).parent / ("topos_inspect" + _EXE))
+except Exception:
+    pass
 INSPECT = next((p for p in INSPECT_CANDIDATES if p.exists()),
                INSPECT_CANDIDATES[0])
+
+
+def _inspect_cli_blocked_by_policy(out) -> bool:
+    """W01：本机 Device Guard/WDAC 拒绝运行新构建的未签名 exe
+    （退出码非 0 + 「策略阻止」字样）——结构性 skip，不算用例失败。"""
+    blob = (out.stderr or "") + (out.stdout or "")
+    return "策略阻止" in blob or "blocked by policy" in blob.lower()
 
 
 def _make_fc(w: int, h: int, qp: int, v8: bool = True) -> _CFrameConfig:
@@ -63,8 +82,21 @@ def _inspect(pkt: bytes) -> str:
     p = REPO / ".v8_pytest_tmp.tpkt"
     p.write_bytes(pkt)
     try:
-        out = subprocess.run([str(INSPECT), str(p)], capture_output=True,
-                             text=True, timeout=60)
+        try:
+            out = subprocess.run([str(INSPECT), str(p)], capture_output=True,
+                                 text=True, timeout=60)
+        except OSError as exc:
+            # W01：AppLocker/WDAC 在 CreateProcess 阶段即拒绝（WinError
+            # 4551，仅影响未签名新构建 exe 的执行，不影响进程内 DLL）。
+            if "策略" in str(exc) or "policy" in str(exc).lower():
+                pytest.skip(
+                    f"topos_inspect.exe 被本机应用控制策略阻止启动"
+                    f"（{exc}；结构性环境限制，W01 登记）")
+            raise
+        if out.returncode != 0 and _inspect_cli_blocked_by_policy(out):
+            pytest.skip(
+                "topos_inspect.exe 被本机 Device Guard 策略阻止执行"
+                "（未签名新构建；结构性环境限制，W01 登记）")
         assert out.returncode == 0, out.stderr
         return out.stdout
     finally:

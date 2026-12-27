@@ -80,6 +80,34 @@ typedef void (*tc_dequant_inverse_fn)(const struct tc_quant_ctx* ctx, const int3
  * 重选后需重新解析才生效（解码每帧入口重取，满足差分测试语义）。 */
 tc_dequant_inverse_fn tc_simd_resolve_dequant_inverse(uint8_t wide);
 
+/* Optional fused reconstruction of a complete 8x8 block into a 10- or
+ * 12-bit plane. The destination stride is measured in uint16_t samples. */
+typedef void (*tc_inverse_store_fn)(const struct tc_quant_ctx* ctx, const int32_t q[64],
+                                      uint32_t ac_rowmask, uint16_t* dst, size_t stride);
+/* Resolve once per slice. The returned kernel is valid for that quantization context. */
+tc_inverse_store_fn tc_simd_resolve_inverse_store(tc_dequant_inverse_fn inverse,
+                                                  const struct tc_quant_ctx* ctx,
+                                                  uint8_t depth);
+
+/* Exact 2:1 (scan 0..24 or all) and 4:1 (0..10), complete target blocks only. */
+typedef void (*tc_reduced_store_fn)(const struct tc_quant_ctx* ctx, const int32_t q[64],
+                                    uint16_t* dst, size_t stride, int32_t mid);
+tc_reduced_store_fn tc_simd_resolve_reduced_store(tc_dequant_inverse_fn inverse,
+                                                  uint8_t limit);
+
+/* Optional 5/16 sample kernel. Phase bits are the x/y block parity.
+ * Outputs are packed in row-major order with room for SIMD padding. */
+typedef void (*tc_dequant_inverse_5_16_fn)(const struct tc_quant_ctx* ctx,
+                                           const int32_t q[64], uint32_t phase,
+                                           int32_t out[12]);
+tc_dequant_inverse_5_16_fn tc_simd_resolve_dequant_inverse_5_16(tc_dequant_inverse_fn inverse);
+
+/* Optional full-block store for DC and one AC coefficient (at most 12-bit). */
+typedef void (*tc_single_ac_store_fn)(const struct tc_quant_ctx* ctx, int32_t dc,
+                                     uint32_t natural, int32_t ac, uint16_t* dst,
+                                     size_t stride, int32_t mid, uint16_t max);
+tc_single_ac_store_fn tc_simd_resolve_single_ac_store(tc_dequant_inverse_fn inverse);
+
 /* 批 4：宽位深融合反量化+逆变换的稳定入口（= 标量 compose；可直接取址
  * 作 fn 指针用，dec 帧内 per-frame 覆写用）。语义 ==
  * tc_dequant_block_ctx + tc_transform_inverse_8x8_scalar（宽钳位）。 */
@@ -95,16 +123,14 @@ void tc_simd_dequant_inverse_8x8x4(const struct tc_quant_ctx* ctx, const int64_t
 /* M10-6.3B：gather 型量化（zigzag 直写 + 64 位非零掩码）。
  * 语义 == tc_quant_block_zigzag，另产出 nz_zz（bit sp = q_out[sp] != 0）；
  * 无 AVX2 后端时为 scalar 回退（量化同源 + 掩码顺序推导）。
- * 批 4：wide != 0（bd≥13，fastdiv n 域 ≤2^25 不覆盖）恒返回 scalar 回退
- * （tc_quant_block_zigzag exact_div 真除法路）。 */
+ * wide != 0 uses scalar with the wider coefficient clamp and reciprocal. */
 typedef void (*tc_quant_zz_fn)(const struct tc_quant_ctx* ctx, const int32_t F[64],
                                int32_t q_out[64], uint64_t* nz_zz);
 tc_quant_zz_fn tc_simd_resolve_quant_zz(uint8_t wide);
 
 /* P-速⑥：自然序量化（F 顺序读、q 顺序写、掩码自然序 bit k ↔ q_out[k]；
  * zigzag 域翻译由调用方经 kTcZigzag/kTcZigzagInv 完成）。数值与
- * tc_simd_resolve_quant_zz 的内核逐系数一致。解析周期语义同上（wide 恒
- * scalar 回退）。 */
+ * tc_simd_resolve_quant_zz 的内核逐系数一致。AVX2 also covers wide. */
 typedef void (*tc_quant_nat_fn)(const struct tc_quant_ctx* ctx, const int32_t F[64],
                                 int32_t q_out[64], uint64_t* nz_nat);
 tc_quant_nat_fn tc_simd_resolve_quant_nat(uint8_t wide);
@@ -119,6 +145,9 @@ int32_t tc_dev_simd_mode(void);
 
 /* 当前生效后端描述："scalar" / "avx2" / "neon"（诊断/测试断言用） */
 const char* tc_dev_simd_backend(void);
+
+/* True when AVX2 is selected, honoring the dev scalar override. */
+int tc_simd_avx2_enabled(void);
 
 /* 本构建支持的 SIMD 后端存在性（编译期门控；测试用） */
 int tc_simd_have_avx2(void);

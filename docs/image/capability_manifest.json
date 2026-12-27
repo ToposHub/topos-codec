@@ -1,5 +1,5 @@
 {
-  "$comment": "Topos Image 能力单一真相源（阶段 2 起）。登记规则同 docs/codec/capability_manifest.json：只登记真正通过全部验收门槛的组合；任何变更必须先改这里，再改实现，最后跑校验。Python 集成（阶段 5）与 CLI（阶段 4）从本文件读取，禁止手抄。 浮点四档（v1.8 ADR-C057，2026-09-21 补录）：GBR444 float16（pf2/bd16/image_profile 4 + qm0 + transfer linear），float-ultra qp44 / high qp58 / medium qp72 / low qp82——不追无损，视觉透明/高画质/代理/审片代理四档；TMET tier id 与整数阶梯共用 1..4，浮点域由 IDSC sample_kind=HALF 自描述；真无损走 --half --qp 20/32 显式档。",
+  "$comment": "Topos Image 能力单一真相源（阶段 2 起）。登记规则同 docs/capability_manifest.json：只登记真正通过全部验收门槛的组合；任何变更必须先改这里，再改实现，最后跑校验。Python 集成（阶段 5）与 CLI（阶段 4）从本文件读取，禁止手抄。 浮点四档（v1.8 ADR-C057，2026-09-21 补录）：GBR444 float16（pf2/bd16/image_profile 4 + qm0 + transfer linear），float-ultra qp44 / high qp58 / medium qp72 / low qp82——不追无损，视觉透明/高画质/代理/审片代理四档；TMET tier id 与整数阶梯共用 1..4，浮点域由 IDSC sample_kind=HALF 自描述；真无损走 --half --qp 20/32 显式档。 TOPOS FLOAT 五档使用 image_profile 5 和 sample_kind 2，交付与读回均为线性浮点。旧四档保留 image_profile 4。",
   "schema_version": 1,
   "image": {
     "label": "Topos Image v1 Preview",
@@ -109,6 +109,29 @@
       "status": "supported",
       "evidence": "native test_half_map（映射双举/golden/qp0 端到端逐位无损）+ tests/media/test_topos_half_float.py（parity/编码-解码往返/构造器交叉）",
       "note": "HALF 样本域（2026-09-19 激活）：half16 经冻结单调映射（§15）转 u16 码值进 bd16 整数管线——压缩与 UINT 完全一致。qp 0-10（Q=1）逐位无损（内容须在 token 域内，越界显式拒绝）；实测 qp 11-36 自然内容逐位无损，推荐工作 qp>=20（Q>=8 全内容可编）。产品阶梯（v1.8 ADR-C057，不追无损）：float-ultra qp44 / float-high qp58 / float-medium qp72 / float-low qp82，TMET 展示名 toos <Quality> 16bit float（tier id 与整数阶梯共用 1..4，浮点域由 sample_kind 自描述）；真无损 --half --qp 20 显式达成。HDR 线性合成中间件/精确缓存主档"
+    },
+    "5": {
+      "name": "TOPOS FLOAT",
+      "codec_pixel_format": "gbr",
+      "codec_profile": 5,
+      "bit_depths": [
+        10,
+        12
+      ],
+      "chroma": "4:4:4",
+      "subsampling": 0,
+      "matrix": "identity",
+      "transfer": "linear（color_transfer=8）",
+      "sample_kind": "companded（IDSC.sample_kind=2）",
+      "lossy_tier_nonfinite_policy": "reject_before_publish",
+      "alpha": [
+        "absent",
+        "straight_a16_lossless",
+        "premultiplied_a16_lossless"
+      ],
+      "alpha_storage": "mode 1，0..1 线性覆盖度的 IEEE 754 binary16 位模式，无损保存，不应用 RGB 传输曲线",
+      "status": "supported",
+      "note": "应用侧交付线性浮点，10/12 位仅标识存储码值。TMET tier_id=0，label 使用完整档位名。浮点家族默认 float-standard。1080p 体积为三帧线性图像编码均值（十进制 MB），随画面细节变化。"
     }
   },
   "constraints": {
@@ -200,6 +223,56 @@
       "anchor_mb_per_frame_1080p": 3.4,
       "note": "GBR 全带宽（10-bit，Image HQ）+ flat 保真矩阵：视觉无损级 + 全色度分辨率；prores422HQ/DNxHR HQX 1080p 实测 2.68/4.10 MB，PSNR≈58.6~59.9 dB（8-bit RGB 域），高于 422-ultra（同素材 54.8~56.2 dB）约 +4dB。修订六 2026-09-12：12-bit→10-bit（与 CLI 档位表同步，修复此前 tiers 内残留的修订前数值）",
       "qmatrix": 0
+    },
+    "float-proxy": {
+      "label": "TOPOS FLOAT Proxy",
+      "image_profile": 5,
+      "pixel_format": 2,
+      "bit_depth": 10,
+      "qp": 76,
+      "qmatrix": 0,
+      "sample_kind": "companded",
+      "anchor_mb_per_frame_1080p": 0.50
+    },
+    "float-lt": {
+      "label": "TOPOS FLOAT LT",
+      "image_profile": 5,
+      "pixel_format": 2,
+      "bit_depth": 10,
+      "qp": 72,
+      "qmatrix": 0,
+      "sample_kind": "companded",
+      "anchor_mb_per_frame_1080p": 0.96
+    },
+    "float-standard": {
+      "label": "TOPOS FLOAT",
+      "image_profile": 5,
+      "pixel_format": 2,
+      "bit_depth": 12,
+      "qp": 72,
+      "qmatrix": 0,
+      "sample_kind": "companded",
+      "anchor_mb_per_frame_1080p": 1.58
+    },
+    "float-hq": {
+      "label": "TOPOS FLOAT HQ",
+      "image_profile": 5,
+      "pixel_format": 2,
+      "bit_depth": 12,
+      "qp": 67,
+      "qmatrix": 0,
+      "sample_kind": "companded",
+      "anchor_mb_per_frame_1080p": 2.46
+    },
+    "float-xq": {
+      "label": "TOPOS FLOAT XQ",
+      "image_profile": 5,
+      "pixel_format": 2,
+      "bit_depth": 12,
+      "qp": 64,
+      "qmatrix": 0,
+      "sample_kind": "companded",
+      "anchor_mb_per_frame_1080p": 3.03
     },
     "float-low": {
       "label": "toos Low 16bit float",

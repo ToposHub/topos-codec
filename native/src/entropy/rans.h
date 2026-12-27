@@ -58,6 +58,24 @@ typedef struct tc_rans_enc {
     int overflow;
 } tc_rans_enc;
 
+/* Encoder parameters for a symbol whose post-renormalization state is positive
+ * and below x_max. Only used by the rANS2 emission loops. */
+typedef struct tc_rans_enc_symbol {
+    uint32_t x_max;
+    uint32_t reciprocal;
+    uint16_t complement;
+    uint16_t bias;
+    uint8_t shift;
+} tc_rans_enc_symbol;
+
+void tc_rans_enc_symbol_init(tc_rans_enc_symbol* out, uint32_t freq, uint32_t cum);
+
+static inline uint32_t tc_rans_enc_symbol_next(uint32_t x, tc_rans_enc_symbol symbol)
+{
+    const uint32_t q = (uint32_t)(((uint64_t)x * symbol.reciprocal) >> symbol.shift);
+    return x + q * symbol.complement + symbol.bias;
+}
+
 void tc_rans_enc_init(tc_rans_enc* e, uint8_t* buf, size_t cap);
 /* 单符号编码（模型可逐符号切换——三族 + RAW 位共用一个状态流）。
  * 域外符号（≥syms）或 freq 0：返回 TC_ERR_INVALID_ARGUMENT。溢出置
@@ -169,20 +187,26 @@ typedef struct tc_rans_lut { uint8_t sym[TC_RANS_SCALE_TOTAL]; } tc_rans_lut;
 
 void tc_rans_lut_build(tc_rans_lut* l, const tc_rans_model* m);
 
+/* Advance the state for a symbol whose interval has already been identified. */
+static inline int32_t tc_rans_advance(tc_rans_dec* d, uint32_t freq, uint32_t interval_offset)
+{
+    d->x = freq * (d->x >> TC_RANS_SCALE_BITS) + interval_offset;
+    while (d->x < TC_RANS_L) {
+        if (d->pos >= d->size) { return TC_ERR_TRUNCATED; }
+        d->x = (d->x << 8) | d->buf[d->pos++];
+    }
+    return TC_OK;
+}
+
 /* slot→sym 查 LUT（免线性扫）；状态更新用模型 freq/cum（同通用 get） */
 static inline int32_t tc_rans_get_lut(tc_rans_dec* d, const tc_rans_lut* l,
                                       const tc_rans_model* m, uint32_t* sym_out)
 {
     const uint32_t slot = d->x & (TC_RANS_SCALE_TOTAL - 1u);
     const uint32_t s = l->sym[slot];
-    const uint32_t f = m->freq[s];
-    d->x = f * (d->x >> TC_RANS_SCALE_BITS) + slot - m->cum[s];
-    while (d->x < TC_RANS_L) {
-        if (d->pos >= d->size) { return TC_ERR_TRUNCATED; }
-        d->x = (d->x << 8) | d->buf[d->pos++];
-    }
-    *sym_out = s;
-    return TC_OK;
+    const int32_t rc = tc_rans_advance(d, m->freq[s], slot - m->cum[s]);
+    if (rc == TC_OK) { *sym_out = s; }
+    return rc;
 }
 
 /* ---- V2-R slice 表传输（ADR-C034；三族 = DC_CAT/RUN/LEVEL_CAT）----
@@ -224,12 +248,16 @@ static inline int32_t tc_rans_put_suffix(tc_rans_enc* e, uint32_t m, uint32_t ca
 
 static inline int32_t tc_rans_get_suffix(tc_rans_dec* d, uint32_t cat, uint32_t* m_out)
 {
+    /* Categories zero and one have no suffix. A zero-width chunk is an
+     * identity on a normalized decoder, so small levels share the same
+     * path without a branch on every coefficient. Retain split refills
+     * for the largest DC / level categories. */
+    const uint32_t width = cat - (uint32_t)(cat != 0u);
     uint32_t v = 0u;
-    if (cat > 1u) {
-        int32_t rc = tc_rans_get_rawbits(d, cat - 1u, &v);
-        if (rc != TC_OK) { return rc; }
-    }
-    *m_out = cat == 0u ? 0u : (1u << (cat - 1u)) | v;
+    const int32_t rc = width > 23u ? tc_rans_get_rawbits(d, width, &v)
+                                   : tc_rans_get_chunk(d, width, &v);
+    if (rc != TC_OK) { return rc; }
+    *m_out = ((1u << cat) >> 1u) | v;
     return TC_OK;
 }
 
@@ -256,6 +284,59 @@ static inline int32_t tc_rans_get_suffix(tc_rans_dec* d, uint32_t cat, uint32_t*
 #define TC_RANS2_PREFIX_MAX                                                  \
     (1u + TC_RANS2_DC_CTX * TC_RANS_DC_SYMS + TC_RANS_RUN_SYMS +             \
      TC_RANS2_PREV_CTX * TC_RANS_LVL_SYMS)  /* 350：flags+全条件表上界 */
+
+/* LEVEL 二级表。连续 8 槽属于同一符号时，主表直接给出
+ * [0 | freq:13 | sym:6 | cum:12]（单符号 freq=4096 也能表示）。
+ * 跨符号组置最高位，其余位为扩展表起点。每个跨组至少包含一个
+ * CDF 内边界，最多 syms-1 组。保留 4 KiB 步长，复用原有 LUT 分配。 */
+#define TC_RANS2_LVL_SHIFT 3u
+#define TC_RANS2_LVL_GROUP (1u << TC_RANS2_LVL_SHIFT)
+#define TC_RANS2_LVL_SPLIT 0x80000000u
+typedef struct tc_rans2_level_lut {
+    uint32_t primary[TC_RANS_SCALE_TOTAL / TC_RANS2_LVL_GROUP];
+    uint32_t extra[TC_RANS_MAX_SYMS * TC_RANS2_LVL_GROUP];
+} tc_rans2_level_lut;
+
+static inline void tc_rans2_level_lut_build(tc_rans2_level_lut* lut, const tc_rans_model* m)
+{
+    const uint32_t mask = TC_RANS2_LVL_GROUP - 1u;
+    uint32_t used = 0u;
+    for (uint32_t s = 0u; s < m->syms; ++s) {
+        const uint32_t freq = m->freq[s];
+        if (freq == 0u) { continue; }
+        uint32_t pos = m->cum[s];
+        const uint32_t end = pos + freq;
+        const uint32_t entry = (freq << 18u) | (s << TC_RANS_SCALE_BITS) | pos;
+        /* CDF 连续，未对齐的头部续写上一符号已开始的扩展组。 */
+        while (pos < end && (pos & mask) != 0u) {
+            lut->extra[used++] = entry;
+            ++pos;
+        }
+        if (pos == end) { continue; }
+        const uint32_t hi = end >> TC_RANS2_LVL_SHIFT;
+        for (uint32_t i = pos >> TC_RANS2_LVL_SHIFT; i < hi; ++i) {
+            lut->primary[i] = entry;
+        }
+        if ((end & mask) != 0u) {
+            lut->primary[hi] = TC_RANS2_LVL_SPLIT | used;
+            for (uint32_t i = 0u; i < (end & mask); ++i) { lut->extra[used++] = entry; }
+        }
+    }
+}
+
+static inline int32_t tc_rans2_get_level(tc_rans_dec* d, const tc_rans2_level_lut* lut,
+                                         uint32_t* sym_out)
+{
+    const uint32_t slot = d->x & (TC_RANS_SCALE_TOTAL - 1u);
+    uint32_t entry = lut->primary[slot >> TC_RANS2_LVL_SHIFT];
+    if ((entry & TC_RANS2_LVL_SPLIT) != 0u) {
+        entry = lut->extra[(entry & ~TC_RANS2_LVL_SPLIT) + (slot & (TC_RANS2_LVL_GROUP - 1u))];
+    }
+    const uint32_t cum = entry & (TC_RANS_SCALE_TOTAL - 1u);
+    const int32_t rc = tc_rans_advance(d, entry >> 18u, slot - cum);
+    if (rc == TC_OK) { *sym_out = (entry >> TC_RANS_SCALE_BITS) & 63u; }
+    return rc;
+}
 
 /* lvl|位置桶：{1-7, 8-15, 16-31, 32-63}（pos 为 zigzag 序 1..63） */
 static inline uint32_t tc_rans2_pos_ctx(uint32_t pos)

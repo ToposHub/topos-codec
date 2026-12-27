@@ -282,6 +282,146 @@ static void test_lut_equivalence(void)
     }
 }
 
+/* 每一槽均对照原始 CDF，覆盖补位前截断、只补到一字节和完整输入。 */
+static void test_rans2_level_lut(void)
+{
+    const uint8_t refill[] = {0x57u, 0xc3u};
+    const uint32_t bases[] = {TC_RANS_L, UINT32_MAX - (TC_RANS_SCALE_TOTAL - 1u)};
+    const uint32_t last = TC_RANS_LVL_SYMS - 1u;
+    tc_rans2_level_lut lut;
+    for (uint32_t trial = 0u; trial < 12u; ++trial) {
+        uint32_t counts[TC_RANS_LVL_SYMS] = {0};
+        if (trial == 0u) {
+            counts[last] = 1u;  /* freq=4096，最高类别 */
+        } else if (trial == 1u) {
+            counts[0] = 8u;
+            counts[4] = TC_RANS_SCALE_TOTAL - 16u;
+            counts[last] = 8u;  /* 全部组对齐 */
+        } else if (trial == 2u) {
+            /* 同一组内有多个边界，首尾两槽均为 freq=1。 */
+            for (uint32_t s = 0u; s < 9u; ++s) { counts[s] = 1u; }
+            counts[15] = TC_RANS_SCALE_TOTAL - 10u;
+            counts[last] = 1u;
+        } else if (trial == 3u) {
+            /* 27 个边界各自落在不同的跨符号组。 */
+            counts[0] = 1u;
+            for (uint32_t s = 1u; s < last; ++s) { counts[s] = 8u; }
+            counts[last] = TC_RANS_SCALE_TOTAL - 1u - 8u * (last - 1u);
+        } else {
+            for (uint32_t s = 0u; s <= last; ++s) {
+                counts[s] = (uint32_t)(mt_rand_u64() & 255u);
+            }
+        }
+        tc_rans_model model;
+        const int32_t rc = tc_rans_model_build(&model, counts, TC_RANS_LVL_SYMS);
+        MT_CHECK(rc == TC_OK);
+        if (rc != TC_OK) { return; }
+        tc_rans2_level_lut_build(&lut, &model);
+        for (uint32_t slot = 0u; slot < TC_RANS_SCALE_TOTAL; ++slot) {
+            for (size_t b = 0u; b < sizeof(bases) / sizeof(bases[0]); ++b) {
+                for (size_t bytes = 0u; bytes <= sizeof(refill); ++bytes) {
+                    tc_rans_dec ref = {bases[b] | slot, refill, bytes, 0u};
+                    tc_rans_dec actual = ref;
+                    uint32_t sym = UINT32_MAX, decoded = UINT32_MAX;
+                    const int32_t expected = tc_rans_get(&ref, &model, &sym);
+                    MT_CHECK(tc_rans2_get_level(&actual, &lut, &decoded) == expected);
+                    MT_CHECK_EQ_U64(decoded, sym);
+                    MT_CHECK_EQ_U64(actual.x, ref.x);
+                    MT_CHECK_EQ_U64(actual.pos, ref.pos);
+                }
+            }
+        }
+    }
+}
+
+static void test_final_run_interval(void)
+{
+    const uint32_t freqs[] = {0u, 1u, 16u, 2048u, TC_RANS_SCALE_TOTAL};
+    const uint8_t refill[] = {0x42u, 0x81u};
+    for (size_t f = 0u; f < sizeof(freqs) / sizeof(freqs[0]); ++f) {
+        const uint32_t freq = freqs[f];
+        const uint32_t start = TC_RANS_SCALE_TOTAL - freq;
+        uint32_t counts[TC_RANS_RUN_SYMS] = {0};
+        counts[0] = start;
+        counts[63] = freq;
+        tc_rans_model model;
+        MT_CHECK(tc_rans_model_build(&model, counts, TC_RANS_RUN_SYMS) == TC_OK);
+        MT_CHECK_EQ_U64(model.cum[63], start);
+        if (start != 0u) {
+            tc_rans_dec before = {0};
+            before.x = TC_RANS_L + start - 1u;
+            before.buf = refill;
+            before.size = sizeof(refill);
+            uint32_t sym = 63u;
+            MT_CHECK(tc_rans_get(&before, &model, &sym) == TC_OK);
+            MT_CHECK_EQ_U64(sym, 0u);
+        }
+        if (freq == 0u) { continue; }
+        const uint32_t slots[] = {start, TC_RANS_SCALE_TOTAL - 1u};
+        for (size_t q = 0u; q < sizeof(slots) / sizeof(slots[0]); ++q) {
+            for (size_t bytes = 0u; bytes <= sizeof(refill); ++bytes) {
+                tc_rans_dec ref = {0};
+                ref.x = TC_RANS_L + slots[q];
+                ref.buf = refill;
+                ref.size = bytes;
+                tc_rans_dec fast = ref;
+                uint32_t sym = 0u;
+                const int32_t expected = tc_rans_get(&ref, &model, &sym);
+                MT_CHECK(tc_rans_advance(&fast, model.freq[63], slots[q] - start) == expected);
+                MT_CHECK_EQ_U64(fast.pos, ref.pos);
+                MT_CHECK_EQ_U64(fast.x, ref.x);
+                if (expected == TC_OK) { MT_CHECK_EQ_U64(sym, 63u); }
+            }
+        }
+    }
+}
+
+static void test_suffix_states(void)
+{
+    const uint8_t refill[] = {0xabu, 0x01u, 0x00u, 0xffu};
+    for (uint32_t cat = 0u; cat < TC_RANS_DC_SYMS; ++cat) {
+        for (size_t bytes = 0u; bytes <= sizeof(refill); ++bytes) {
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                tc_rans_dec ref = {0};
+                const uint32_t high_bits = rng();
+                ref.x = i == 0u ? TC_RANS_L : (high_bits << 7u) | (rng() & 127u) | TC_RANS_L;
+                ref.buf = refill;
+                ref.size = bytes;
+                tc_rans_dec actual = ref;
+                uint32_t suffix = 0u;
+                uint32_t value = UINT32_MAX;
+                const int32_t expected = cat > 1u
+                    ? tc_rans_get_rawbits(&ref, cat - 1u, &suffix) : TC_OK;
+                MT_CHECK(tc_rans_get_suffix(&actual, cat, &value) == expected);
+                MT_CHECK_EQ_U64(actual.x, ref.x);
+                MT_CHECK_EQ_U64(actual.pos, ref.pos);
+                const uint32_t magnitude = cat == 0u ? 0u : (1u << (cat - 1u)) | suffix;
+                MT_CHECK_EQ_U64(value, expected == TC_OK ? magnitude : UINT32_MAX);
+            }
+        }
+    }
+}
+
+static void test_encoder_symbol_transition(void)
+{
+    for (uint32_t freq = 1u; freq <= TC_RANS_SCALE_TOTAL; ++freq) {
+        const uint32_t cum = TC_RANS_SCALE_TOTAL - freq;
+        tc_rans_enc_symbol symbol;
+        tc_rans_enc_symbol_init(&symbol, freq, cum);
+        for (uint32_t i = 0u; i < 160u; ++i) {
+            /* Cover both ends, including exact quotient boundaries, and
+             * sample the rest of the positive renormalized state range. */
+            const uint32_t high_bits = rng();
+            const uint32_t random_state = (high_bits << 8u) | (rng() & 255u);
+            const uint32_t x = i < 32u ? i + 1u :
+                (i < 64u ? symbol.x_max - 1u - (i - 32u) :
+                 1u + random_state % (symbol.x_max - 1u));
+            const uint32_t expected = (x / freq) * TC_RANS_SCALE_TOTAL + x % freq + cum;
+            MT_CHECK_EQ_U64(tc_rans_enc_symbol_next(x, symbol), expected);
+        }
+    }
+}
+
 int main(void)
 {
     test_model_build();
@@ -290,5 +430,9 @@ int main(void)
     test_uniform_bit_cost();
     test_mixed_rawbits_roundtrip();
     test_lut_equivalence();
+    test_rans2_level_lut();
+    test_final_run_interval();
+    test_suffix_states();
+    test_encoder_symbol_transition();
     return MT_MAIN_RETURN();
 }

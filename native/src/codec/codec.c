@@ -11,6 +11,7 @@
  */
 #include "common/alloc.h"
 #include "codec.h"
+#include "compact_alpha.h"
 #include "ctx_ceiling.h"
 #include <stdio.h>
 
@@ -495,7 +496,12 @@ int32_t tc_frame_config_validate(const topos_frame_config* cfg)
          * [3]/[4] 粒度槽、[5..7] 恒 0。 */
         const int rsv_end = em_lo >= 10u ? 6 : (em_lo == 9u ? 5 : 3);
         for (int i = rsv_end; i < 8; ++i) {
-            if (em_lo == 8u && i == 5) { continue; } /* 特性槽单独校验 */
+            if (em_lo == 8u && (i == 5 || i == 6)) { continue; }
+            if (i == 7 && cfg->reserved[7] == TC_ENCODE_COMPACT_ALPHA &&
+                em_lo == 8u && cfg->profile == 5u && cfg->pixel_format == 2u &&
+                (cfg->bit_depth == 10u || cfg->bit_depth == 12u) &&
+                cfg->color_transfer == 8u && cfg->color_range == 1u &&
+                cfg->alpha_mode == 1u && cfg->alpha_bit_depth == 16u) { continue; }
             if (cfg->reserved[i] != 0u) {
                 tc_set_error(TC_ERR_INVALID_ARGUMENT,
                              "reserved[%d] must be 0 (got %u)",
@@ -517,6 +523,14 @@ int32_t tc_frame_config_validate(const topos_frame_config* cfg)
                              (unsigned)feats);
                 return TC_ERR_INVALID_ARGUMENT;
             }
+        }
+        if (em_lo == 8u && cfg->reserved[6] != 0u &&
+            (cfg->reserved[6] != TC_ENCODE_AC_DEADZONE_EIGHTH ||
+             cfg->profile != 3u || cfg->pixel_format != 0u ||
+             cfg->bit_depth != 10u || cfg->alpha_mode != 0u)) {
+            tc_set_error(TC_ERR_INVALID_ARGUMENT,
+                         "AC dead zone option requires opaque profile 3 / 4:2:2 / 10-bit");
+            return TC_ERR_INVALID_ARGUMENT;
         }
         if (em_lo == 10u || em_lo == 11u) {
             /* V9 / V7-R3（ADR-C048）：frame_type 0=I/1=P；ref_distance
@@ -554,10 +568,8 @@ int32_t tc_frame_config_validate(const topos_frame_config* cfg)
                      (unsigned)cfg->alpha_bit_depth);
         return TC_ERR_INVALID_ARGUMENT;
     }
-    /* 批 4 阶段 2：bd16 编码面已随融合前向 i32 重做解锁（i32 前向
-     * AVX2/NEON/SCALAR 三路 + 量化 exact_div 真除法 + 宽域反量化/逆变换
-     * 标量 compose）；SIMD 量化/融合内核为 2^25 域，bd≥13 经 resolve
-     * wide 门控走标量/宽路（dispatch.h）。 */
+    /* bd16 uses the i32 forward transform, wide reciprocal quantization, and
+     * the wider dequantization clamp. Dispatch selects compatible kernels. */
     if (cfg->pixel_format == 3u) {
         /* TRAW（批 1）：alpha 与 CFA 互斥；qp_delta_chroma 无色度语义——
          * 非 0 显式拒绝（不静默忽略，防止调用方误用）。 */
@@ -779,12 +791,14 @@ typedef struct enc_alpha_band {
 typedef struct enc_shared {
     topos_frame_header fh;
     const topos_frame_input* in;
+    int compact_alpha;
     uint32_t slice_rows;
     int32_t qp_delta_luma;   /* slice 级码率调节（plane0） */
     int32_t qp_delta_chroma; /* plane1/2 */
     asm_buf ab;
     tc_bitwriter bw;
     int bw_ok;
+    uint32_t worker_limit; /* Zero outside a worker-limited encode loan. */
     uint16_t* coded;      /* 全 plane coded 拼接区：plane p 基址 = coded + coded_off[p] */
     const uint16_t* plane_src[4]; /* M11-2a：对齐直通时的调用方输入平面（只读） */
     int plane_direct[4];          /* 1 = band 任务直读 plane_src[p]（免 pad 拷贝） */
@@ -870,9 +884,17 @@ typedef struct enc_shared {
      * aq_on=0（默认）时偏移全 0，行为与旧版逐位一致。 */
     int aq_on;
     int rdo_on;                    /* V2.x：reserved[2]=1 逐系数 level RDO */
+    bool ac_deadzone_eighth;
     uint64_t aq_act[4][TC_MAX_SLICES];
     int8_t aq_off[4][TC_MAX_SLICES];
 } enc_shared;
+
+static void enc_quant_ctx_init(const enc_shared* e, tc_quant_ctx* ctx,
+                               const uint16_t qm[64], uint32_t qp)
+{
+    tc_quant_ctx_init_bd_tbl_dz(ctx, qm, qp, e->fh.bit_depth,
+                              tc_qtbl_of_flags(e->fh.flags), e->ac_deadzone_eighth);
+}
 
 static void enc_free_members(enc_shared* e)
 {
@@ -1415,9 +1437,14 @@ void tc_dev_symbol_pair_hist_get(uint32_t plane, uint64_t* pair_hist)
     }
 }
 
+static uint32_t enc_worker_count(const enc_shared* e)
+{
+    return e->worker_limit != 0u ? e->worker_limit : (uint32_t)tc_dev_thread_count();
+}
+
 static void enc_slots_reserve(enc_shared* e)
 {
-    uint32_t want = (uint32_t)tc_dev_thread_count();
+    uint32_t want = enc_worker_count(e);
     if (want > (uint32_t)TC_SLICE_MAX_THREADS) { want = (uint32_t)TC_SLICE_MAX_THREADS; }
 
     /* M6b：token 数组（每 slot 独立；blocks = max_cols × slice_rows 上界，
@@ -1565,7 +1592,8 @@ static int32_t enc_prepare_plane(enc_shared* e, uint32_t p)
      * 单遍口径 sample：tc_plane_pad_u16 1017/3478 工作样本）。alpha 平面
      * （mode2 原位预量化会写 coded）与非对齐几何仍走拷贝路径。直通读到
      * 的字节与 pad 拷贝产物逐位相同 → 输出逐位不变（golden 钉死）。 */
-    e->plane_direct[p] = (!is_alpha_plane(&e->fh, p) && src_w == dst_w && src_h == dst_h
+    e->plane_direct[p] = ((!is_alpha_plane(&e->fh, p) || e->compact_alpha)
+                          && src_w == dst_w && src_h == dst_h
                           && src_stride == (size_t)dst_w) ? 1 : 0;
     if (e->plane_direct[p] != 0) {
         if (e->in->planes[p] == NULL || src_w == 0u || src_h == 0u
@@ -1656,7 +1684,7 @@ static void fill_color_band(const topos_frame_header* fh, const uint16_t* coded,
             int has_top = by > 0u ? 1 : 0;
             int32_t pred = tc_dc_predict(has_left, dc_b[bx > 0u ? bx - 1u : 0u],
                                          has_top, dc_a[bx]);
-            uint32_t dcm = tc_rice_map_signed(q[bi * 64u] - pred);
+            uint32_t dcm = tc_rice_map_signed_inline(q[bi * 64u] - pred);
             sum_dc += dcm;
             cnt_dc++;
             dc_b[bx] = q[bi * 64u];
@@ -1668,7 +1696,7 @@ static void fill_color_band(const topos_frame_header* fh, const uint16_t* coded,
             uint32_t prev = 0u;
             while (nz != 0u) {
                 const uint32_t pos = tc_ctz64(nz) + 1u;
-                uint32_t lm = tc_rice_map_signed(q[bi * 64u + pos]);
+                uint32_t lm = tc_rice_map_signed_inline(q[bi * 64u + pos]);
                 const uint32_t run = pos - prev - 1u;
                 sum_run += run;
                 cnt_run++;
@@ -1690,6 +1718,26 @@ static void fill_color_band(const topos_frame_header* fh, const uint16_t* coded,
     *k3 = rice_k_estimate(sum_run, cnt_run);
 }
 
+/* 条件联合直方图（随量化统计或从 token 重建，布局 ctx*syms + sym；上下文桶
+ * 定义与解码侧 tc_rans2_*_ctx 同源）。 */
+typedef struct rans2_joints {
+    uint32_t lvl_pos[TC_RANS2_POS_CTX * TC_RANS_LVL_SYMS];
+    uint32_t lvl_prev[TC_RANS2_PREV_CTX * TC_RANS_LVL_SYMS];
+    uint32_t dc_prev[TC_RANS2_DC_CTX * TC_RANS_DC_SYMS];
+} rans2_joints;
+
+/* Same 0, 1, 2..3, >=4 bit-length classes as tc_rans2_prevlvl_ctx.
+ * A mapped value crosses those boundaries at 1, 2 and 8. */
+static inline uint32_t rans2_mapped_ctx(uint32_t m)
+{
+    return (uint32_t)(m != 0u) + (uint32_t)(m >= 2u) + (uint32_t)(m >= 8u);
+}
+
+static inline uint32_t rans2_pos_bucket(uint32_t pos)
+{
+    return (uint32_t)(pos >= 8u) + (uint32_t)(pos >= 16u) + (uint32_t)(pos >= 32u);
+}
+
 /* M6b：token 版 fill —— 量化遍直接产 token + k 统计（不再写 qbuf、不再留
  * 64 系数扫描给熵编码遍）。数值路径与 fill_color_band 完全同源：
  * tc_quant_block_zigzag 输出、DC 链、k 统计累计值逐一相同 → 同 k；
@@ -1705,7 +1753,7 @@ static int32_t fill_color_band_tokens(const topos_frame_header* fh, const uint16
                                    uint32_t y0, uint32_t h,
                                    uint32_t* k1, uint32_t* k2, uint32_t* k3,
                                    uint32_t* dc_hist, uint32_t* run_hist,
-                                   uint32_t* lvl_hist)
+                                   uint32_t* lvl_hist, rans2_joints* joints)
 {
     uint32_t domain_violation = 0u;
     uint32_t cols = fh->plane_block_cols[plane];
@@ -1732,6 +1780,9 @@ static int32_t fill_color_band_tokens(const topos_frame_header* fh, const uint16
 
     memset(dc_a, 0, (size_t)cols * sizeof(int32_t));
     memset(dc_b, 0, (size_t)cols * sizeof(int32_t));
+    /* The DC predictor context spans rows but never a slice boundary. */
+    uint32_t dc_ctx = 0u;
+    if (joints != NULL) { memset(joints, 0, sizeof(*joints)); }
     size_t bi = 0u;
     size_t pi = 0u;
     /* P-速⑤：跨块软件流水——下一块 DCT 先行发射，与当前块 quant 的加载
@@ -1770,7 +1821,7 @@ static int32_t fill_color_band_tokens(const topos_frame_header* fh, const uint16
             int has_top = by > 0u ? 1 : 0;
             int32_t pred = tc_dc_predict(has_left, dc_b[bx > 0u ? bx - 1u : 0u],
                                          has_top, dc_a[bx]);
-            uint32_t dcm = tc_rice_map_signed(qn[0] - pred);
+            uint32_t dcm = tc_rice_map_signed_inline(qn[0] - pred);
             if (dcm > TC_RICE_M_MAX_DC_BD16) {
                 dcm = TC_RICE_M_MAX_DC_BD16;
                 domain_violation = 1u;
@@ -1781,16 +1832,24 @@ static int32_t fill_color_band_tokens(const topos_frame_header* fh, const uint16
                 cnt_dc++;
             }
             dc_b[bx] = qn[0];
-            if (dc_hist != NULL) { dc_hist[tc_vlc_bitlen32(dcm)]++; }
+            if (dc_hist != NULL) {
+                const uint32_t cat = tc_vlc_bitlen32(dcm);
+                dc_hist[cat]++;
+                if (joints != NULL) {
+                    joints->dc_prev[dc_ctx * TC_RANS_DC_SYMS + cat]++;
+                    dc_ctx = 1u + rans2_mapped_ctx(dcm);
+                }
+            }
             if (sym_on) { sym_hist_dc(plane, dcm); }
             if (cap != NULL) { tc_ctx_dc(cap, dcm); }
 
             nz >>= 1u; /* 掩码跳扫（同 fill_color_band）：token 序列不变 */
             uint32_t np = 0u;
+            uint32_t prev_ctx = 4u; /* First AC pair of this block. */
             uint32_t prev = 0u;
             while (nz != 0u) {
                 const uint32_t pos = tc_ctz64(nz) + 1u;
-                uint32_t lm = tc_rice_map_signed(qn[kTcZigzag[pos]]);
+                uint32_t lm = tc_rice_map_signed_inline(qn[kTcZigzag[pos]]);
                 if (lm > TC_RICE_M_MAX_AC_LEVEL_BD16) {
                     lm = TC_RICE_M_MAX_AC_LEVEL_BD16;
                     domain_violation = 1u;
@@ -1809,7 +1868,15 @@ static int32_t fill_color_band_tokens(const topos_frame_header* fh, const uint16
                     cnt_level++;
                 }
                 if (run_hist != NULL) { run_hist[runv]++; }
-                if (lvl_hist != NULL) { lvl_hist[tc_vlc_bitlen32(lm)]++; }
+                if (lvl_hist != NULL) {
+                    const uint32_t cat = tc_vlc_bitlen32(lm);
+                    lvl_hist[cat]++;
+                    if (joints != NULL) {
+                        joints->lvl_pos[rans2_pos_bucket(pos) * TC_RANS_LVL_SYMS + cat]++;
+                        joints->lvl_prev[prev_ctx * TC_RANS_LVL_SYMS + cat]++;
+                        prev_ctx = rans2_mapped_ctx(lm);
+                    }
+                }
                 if (sym_on) { sym_hist_pair(plane, runv, lm); }
                 if (cap != NULL) { tc_ctx_pair(cap, prev, pos, runv, lm); }
                 prev = pos;
@@ -2111,39 +2178,28 @@ static int32_t emit_color_tokens_rans(const enc_band_tok* tok, size_t blocks,
 
 /* ---- V7-R2（ADR-C036）：order-1 上下文 rANS 发射 ---- */
 
-/* 条件联合直方图（token 前向一遍重建，布局 ctx*syms + sym；上下文桶
- * 定义与解码侧 tc_rans2_*_ctx 同源）。 */
-typedef struct rans2_joints {
-    uint32_t lvl_pos[TC_RANS2_POS_CTX * TC_RANS_LVL_SYMS];
-    uint32_t lvl_prev[TC_RANS2_PREV_CTX * TC_RANS_LVL_SYMS];
-    uint32_t dc_prev[TC_RANS2_DC_CTX * TC_RANS_DC_SYMS];
-} rans2_joints;
-
 static void rans2_collect_joints(const enc_band_tok* tok, size_t blocks,
                                  rans2_joints* j)
 {
     memset(j, 0, sizeof(*j));
     size_t pi = 0u;
-    int first_block = 1;
-    uint32_t prev_dcc = 0u;
+    uint32_t dc_ctx = 0u;
     for (size_t b = 0u; b < blocks; ++b) {
         const uint32_t dcc = tc_vlc_bitlen32(tok->dc_m[b]);
         /* D1 上下文 = 前块（raster）DC 类——因果，与后向游走/解码器一致。
          * （初版误用本块自身类做上下文 = 非因果对角 joint，表与流错配。） */
-        j->dc_prev[(size_t)(first_block ? 0u : tc_rans2_dc_ctx(prev_dcc, 1))
-                       * TC_RANS_DC_SYMS + dcc]++;
-        prev_dcc = dcc;
-        first_block = 0;
+        j->dc_prev[(size_t)dc_ctx * TC_RANS_DC_SYMS + dcc]++;
+        dc_ctx = 1u + rans2_mapped_ctx(tok->dc_m[b]);
         const uint32_t np = tok->npair[b];
         uint32_t prev_pos = 0u;
-        uint32_t prev_cat = 0u;
+        uint32_t prev_ctx = 4u;
         for (uint32_t p = 0u; p < np; ++p) {
             const uint32_t cat = tc_vlc_bitlen32(tok->lvl_m[pi]);
             const uint32_t pos = prev_pos + tok->run[pi] + 1u;
-            j->lvl_pos[(size_t)tc_rans2_pos_ctx(pos) * TC_RANS_LVL_SYMS + cat]++;
-            j->lvl_prev[(size_t)tc_rans2_prevlvl_ctx(prev_cat, p != 0u)
-                            * TC_RANS_LVL_SYMS + cat]++;
-            prev_cat = cat;
+            const uint32_t pc = rans2_pos_bucket(pos);
+            j->lvl_pos[(size_t)pc * TC_RANS_LVL_SYMS + cat]++;
+            j->lvl_prev[(size_t)prev_ctx * TC_RANS_LVL_SYMS + cat]++;
+            prev_ctx = rans2_mapped_ctx(tok->lvl_m[pi]);
             prev_pos = pos;
             pi++;
         }
@@ -2174,101 +2230,159 @@ static double rans2_rows_cost(const uint32_t* rows, uint32_t ctx_n, uint32_t nsy
     return bits;
 }
 
-/* ---- S5（ADR-C045）：后向对环的值语义 put 引擎 ----
- * x / fastdiv 以值传递（SSA 驻留寄存器）——导出版经 tc_rans_enc* 指针
- * 访问 e->x，renorm 的 uint8_t 存储按 C 别名规则可能改写任意对象，
- * 迫使每次 put 后从栈重载 e->x/fd（P0 复剖析：后向环自体 ~47%×r2e，
- * 反汇编证实栈往返与调用开销为主体）。运算与 tc_rans_put_fast /
- * tc_rans_put_chunk / tc_rans_put_rawbits 逐位一致（新旧 dylib 差分钉死）。
- *
- * 域契约（省略的防御检查在此为死码，量化管线保证）：lvl bitlen ≤ 27、
- * dc bitlen ≤ 28、run ≤ 62 恒在族字母表内；被发射符号在本 slice 计数
- * ≥1 ⟹ freq ≥1（model_build 保底）。溢出路径逐函数镜像：put_x 置错误
- * 消息（同 put_fast），chunk_x 不置（同 put_chunk——flush 统一补报）。 */
-static inline uint32_t rans2_put_chunk_x(uint32_t x, tc_rans_enc* e, uint32_t w,
-                                         uint32_t c, int32_t* rc)
+/* rANS2 writes backwards into a pre-sized scratch buffer. Each symbol
+ * starts below 2^31, and x_max is at least 2^19, so it emits at most two
+ * bytes. A raw chunk of w bits needs at most ceil(w/8) <= w bytes.
+ * The stores below speculate only into the uncommitted prefix: the
+ * scratch bound includes four state bytes even when no bytes are emitted.
+ * Only the bytes selected by the pointer decrement become part of the
+ * stream. The final state overwrites the last speculative stores. */
+static inline uint32_t rans2_put_chunk_x(uint32_t x, uint8_t** out, uint32_t w,
+                                         uint32_t c)
 {
     const uint32_t thr = 1u << (31u - w);
     while (x >= thr) {
-        if (e->pos >= e->cap) {
-            e->overflow = 1;
-            *rc = TC_ERR_BUFFER_TOO_SMALL;
-            return x;
-        }
-        e->buf[e->pos++] = (uint8_t)(x & 0xFFu);
+        *--*out = (uint8_t)x;
         x >>= 8;
     }
     return (x << w) | (c & ((1u << w) - 1u));
 }
 
-/* tc_rans_put_suffix 的值语义替身（cat−1 个幅度位；cat>24 拆高低块，
- * 次序同 rans.h 原函数）。b==0 为无操作。 */
-static inline uint32_t rans2_put_suffix_x(uint32_t x, tc_rans_enc* e, uint32_t cat,
-                                          uint32_t m, int32_t* rc)
+static inline uint32_t rans2_put_suffix_x(uint32_t x, uint8_t** out, uint32_t cat,
+                                          uint32_t m)
 {
-    uint32_t b = cat > 1u ? cat - 1u : 0u;
-    if (b == 0u || b > 27u) { return x; }
-    if (b > 23u) {
-        x = rans2_put_chunk_x(x, e, b - 16u, m >> 16u, rc);
-        if (*rc != TC_OK) { return x; }
-        b = 16u;
+    if (cat <= 9u) {
+        /* For 0..8 suffix bits, one byte always suffices to renormalize. */
+        const uint32_t bits = cat - (uint32_t)(cat != 0u);
+        const uint32_t emit = (uint32_t)(x >= (1u << (31u - bits)));
+        (*out)[-1] = (uint8_t)x;
+        *out -= emit;
+        return ((x >> (emit * 8u)) << bits) | (m & ((1u << bits) - 1u));
     }
-    return rans2_put_chunk_x(x, e, b, m, rc);
+    if (cat > 28u) { return x; }
+    uint32_t w = cat - 1u;
+    if (w > 23u) {
+        x = rans2_put_chunk_x(x, out, w - 16u, m >> 16u);
+        w = 16u;
+    }
+    return rans2_put_chunk_x(x, out, w, m);
 }
 
-/* tc_rans_put_fast 的值语义替身（f/cum/fd 由调用方按 ctx 行预取；
- * fd 字段预读于 renorm 存储之前——免 char-store 别名重载，分派与
- * tc_fastdiv_apply 同码）。 */
-static inline uint32_t rans2_put_x(uint32_t x, tc_rans_enc* e, uint32_t f,
-                                   uint32_t cum, tc_fastdiv fd, int32_t* rc)
+static inline uint32_t rans2_put_x(uint32_t x, uint8_t** out,
+                                   tc_rans_enc_symbol symbol)
 {
-    const uint64_t magic = fd.magic;
-    const uint32_t fshift = fd.shift;
-    const uint32_t fallback = fd.divisor_fallback;
-    const uint32_t x_max = ((TC_RANS_L >> TC_RANS_SCALE_BITS) << 8) * f;
-    while (x >= x_max) {
-        if (e->pos >= e->cap) {
-            e->overflow = 1;
-            tc_set_error(TC_ERR_BUFFER_TOO_SMALL, "rans encode overflow (%zu/%zu)",
-                         e->pos, e->cap);
-            *rc = TC_ERR_BUFFER_TOO_SMALL;
-            return x;
+    const uint32_t emit = (uint32_t)(x >= symbol.x_max)
+                        + (uint32_t)((x >> 8u) >= symbol.x_max);
+    (*out)[-1] = (uint8_t)x;
+    (*out)[-2] = (uint8_t)(x >> 8u);
+    *out -= emit;
+    x >>= emit * 8u;
+    return tc_rans_enc_symbol_next(x, symbol);
+}
+
+static int32_t rans2_scratch_acquire(enc_shared* es, uint32_t slot, size_t blocks,
+                                     size_t tokens, uint64_t suffix_bits,
+                                     uint8_t** scratch_end)
+{
+    /* Each block emits EOB and DC, each pair emits RUN and LEVEL.
+     * Include the raw suffix bytes and the four-byte state. Frame dimensions
+     * and token_count bound the arithmetic in uint64_t. */
+    const uint64_t cap = 4ull * blocks + 4ull * tokens + suffix_bits + TC_RANS_STATE_BYTES;
+    if (cap > PTRDIFF_MAX) {
+        tc_set_error(TC_ERR_OUT_OF_MEMORY, "rans2 scratch exceeds addressable size");
+        return TC_ERR_OUT_OF_MEMORY;
+    }
+    uint8_t* scratch = enc_scratch_acquire(es, slot, (size_t)cap);
+    if (scratch == NULL) {
+        tc_set_error(TC_ERR_OUT_OF_MEMORY, "rans2 scratch %zu bytes", (size_t)cap);
+        return TC_ERR_OUT_OF_MEMORY;
+    }
+    *scratch_end = scratch + (size_t)cap;
+    return TC_OK;
+}
+
+static void rans2_enc_symbols_init(tc_rans_enc_symbol* out, const tc_rans_model* model)
+{
+    for (uint32_t i = 0u; i < model->syms; ++i) {
+        const uint32_t freq = model->freq[i] != 0u ? model->freq[i] : 1u;
+        tc_rans_enc_symbol_init(&out[i], freq, model->cum[i]);
+    }
+}
+
+/* Walk the decoder's symbol order in reverse. POS walks backwards from
+ * the last zigzag position, PREV uses the preceding pair in forward order. */
+static size_t rans2_emit_reverse(const enc_band_tok* tok, size_t blocks,
+                                 uint32_t lvl_model, uint32_t dc_model,
+                                 tc_rans_enc_symbol dc_symbols[][TC_RANS_DC_SYMS],
+                                 const tc_rans_enc_symbol* run_symbols,
+                                 tc_rans_enc_symbol lvl_symbols[][TC_RANS_LVL_SYMS],
+                                 uint8_t* scratch_end, const uint8_t** data)
+{
+    uint8_t* out = scratch_end;
+    uint32_t x = TC_RANS_L;
+    size_t pi = (size_t)tok->token_count;
+    for (size_t b = blocks; b-- > 0u;) {
+        const uint32_t np = tok->npair[b];
+        pi -= np;
+        x = rans2_put_x(x, &out, run_symbols[63u]);
+        if (lvl_model == TC_RANS2_LVL_POS) {
+            uint32_t pos = 0u;
+            for (uint32_t p = 0u; p < np; ++p) {
+                pos += tok->run[pi + p] + 1u;
+            }
+            for (uint32_t p = np; p-- > 0u;) {
+                const uint32_t lm = tok->lvl_m[pi + p];
+                const uint32_t lsym = tc_vlc_bitlen32(lm);
+                const uint32_t r = tok->run[pi + p];
+                x = rans2_put_suffix_x(x, &out, lsym, lm);
+                const uint32_t lc = tc_rans2_pos_ctx(pos);
+                x = rans2_put_x(x, &out, lvl_symbols[lc][lsym]);
+                x = rans2_put_x(x, &out, run_symbols[r]);
+                pos -= r + 1u;
+            }
+        } else if (lvl_model == TC_RANS2_LVL_PREV) {
+            for (uint32_t p = np; p-- > 0u;) {
+                const uint32_t lm = tok->lvl_m[pi + p];
+                const uint32_t lsym = tc_vlc_bitlen32(lm);
+                x = rans2_put_suffix_x(x, &out, lsym, lm);
+                /* 前 lvl 上下文 = 前向邻居 p−1 的类（后向游走中尚未编码）——
+                 * 直接数组回查，勿用游走状态（那是 p+1） */
+                const uint32_t lc = p != 0u
+                    ? rans2_mapped_ctx(tok->lvl_m[pi + p - 1u]) : 4u;
+                x = rans2_put_x(x, &out, lvl_symbols[lc][lsym]);
+                const uint32_t r = tok->run[pi + p];
+                x = rans2_put_x(x, &out, run_symbols[r]);
+            }
+        } else {
+            for (uint32_t p = np; p-- > 0u;) {
+                const uint32_t lm = tok->lvl_m[pi + p];
+                const uint32_t lsym = tc_vlc_bitlen32(lm);
+                x = rans2_put_suffix_x(x, &out, lsym, lm);
+                x = rans2_put_x(x, &out, lvl_symbols[0u][lsym]);
+                const uint32_t r = tok->run[pi + p];
+                x = rans2_put_x(x, &out, run_symbols[r]);
+            }
         }
-        e->buf[e->pos++] = (uint8_t)(x & 0xFFu);
-        x >>= 8;
+        const uint32_t dcm = tok->dc_m[b];
+        const uint32_t dsym = tc_vlc_bitlen32(dcm);
+        x = rans2_put_suffix_x(x, &out, dsym, dcm);
+        const uint32_t dctx = dc_model == TC_RANS2_DC_PREV && b != 0u
+            ? 1u + rans2_mapped_ctx(tok->dc_m[b - 1u]) : 0u;
+        x = rans2_put_x(x, &out, dc_symbols[dctx][dsym]);
     }
-    uint32_t q;
-#if defined(__SIZEOF_INT128__)
-    if (magic != 0u) {
-        q = (uint32_t)(((unsigned __int128)x * magic) >> 51);
-    } else if (fshift != 0u) {
-        q = x >> fshift;
-    } else {
-        q = fallback <= 1u ? x : x / fallback;
+    out -= TC_RANS_STATE_BYTES;
+    if (data != NULL) {
+        tc_store_be32(out, x);
+        *data = out;
     }
-#elif defined(_MSC_VER) && defined(_M_X64)
-    /* 同 fastdiv.h 的 _umul128 路径：product>>51 == hi<<13 | lo>>51 */
-    if (magic != 0u) {
-        uint64_t hi = 0;
-        uint64_t lo = _umul128((uint64_t)x, magic, &hi);
-        q = (uint32_t)((hi << 13) | (lo >> 51));
-    } else if (fshift != 0u) {
-        q = x >> fshift;
-    } else {
-        q = fallback <= 1u ? x : x / fallback;
-    }
-#else
-    /* 平台兜底：真除数值恒等，同 fastdiv.h 策略 */
-    q = fallback <= 1u ? x : x / fallback;
-#endif
-    return (q << TC_RANS_SCALE_BITS) + (x - q * f) + cum;
+    return (size_t)(scratch_end - out);
 }
 
 /* V7-R2 编码核心：joints/hists → per-slice 模型 argmin → flags + 条件表
  * + rANS 流。bw/bytes_out 契约同 color_tokens_rans_encode（m7 sized 探针
  * 以 bw=NULL 复用，与最终编码逐字节一致）。C1：scratch 从 es 槽位池借用。 */
 /* C5 剖析（TOPOS_CODEC_PROFILE=1）：r2e 内部六段累计 ns——
- * [0]collect_joints [1]模型选择(rows_cost×4) [2]前缀表(row_enc/dec)
+ * [0]重建 joints（直接路径并入 fill） [1]模型选择 [2]前缀表(row_enc/dec)
  * [3]fastdiv+scratch [4]后向环 [5]刷写+bitwriter 拷贝。getter 供
  * 差分机读取；profile 关闭时零开销（每 slice 6 次分支）。 */
 static _Atomic uint64_t g_r2e_stage_ns[6];
@@ -2285,7 +2399,8 @@ static int32_t color_tokens_rans2_encode(const enc_band_tok* tok, size_t blocks,
                                          const uint32_t* run_hist,
                                          const uint32_t* lvl_hist,
                                          tc_bitwriter* bw, size_t* bytes_out,
-                                         enc_shared* es, uint32_t slot)
+                                         enc_shared* es, uint32_t slot,
+                                         const rans2_joints* joints)
 {
     const int r2e_prof = tc_profile_enabled();
     uint64_t r2e_pt = r2e_prof ? tc_profile_now_ns() : 0u;
@@ -2293,23 +2408,26 @@ static int32_t color_tokens_rans2_encode(const enc_band_tok* tok, size_t blocks,
     if (r2e_prof) { uint64_t now_ = tc_profile_now_ns(); \
         atomic_fetch_add_explicit(&g_r2e_stage_ns[i], now_ - r2e_pt, \
                                   memory_order_relaxed); r2e_pt = now_; } } while (0)
-    rans2_joints joints;
-    rans2_collect_joints(tok, blocks, &joints);
-    TC_R2E_STAGE(0);
+    rans2_joints rebuilt;
+    if (joints == NULL) {
+        rans2_collect_joints(tok, blocks, &rebuilt);
+        joints = &rebuilt;
+        TC_R2E_STAGE(0);
+    }
 
     /* 模型选择：代价 = 量化表精确符号位 + 表字节（族间独立可加；
      * 候选序 NONE→POS→PREV，严格小于才切换——确定性平手裁决） */
     uint32_t lvl_model = TC_RANS2_LVL_NONE;
     double best = rans2_rows_cost(lvl_hist, 1u, TC_RANS_LVL_SYMS)
                 + 8.0 * (double)TC_RANS_LVL_SYMS;
-    const double pos_cost = rans2_rows_cost(joints.lvl_pos, TC_RANS2_POS_CTX,
+    const double pos_cost = rans2_rows_cost(joints->lvl_pos, TC_RANS2_POS_CTX,
                                             TC_RANS_LVL_SYMS)
                           + 8.0 * (double)(TC_RANS2_POS_CTX * TC_RANS_LVL_SYMS);
     if (pos_cost < best) {
         best = pos_cost;
         lvl_model = TC_RANS2_LVL_POS;
     }
-    const double prev_cost = rans2_rows_cost(joints.lvl_prev, TC_RANS2_PREV_CTX,
+    const double prev_cost = rans2_rows_cost(joints->lvl_prev, TC_RANS2_PREV_CTX,
                                              TC_RANS_LVL_SYMS)
                            + 8.0 * (double)(TC_RANS2_PREV_CTX * TC_RANS_LVL_SYMS);
     if (prev_cost < best) {
@@ -2318,7 +2436,7 @@ static int32_t color_tokens_rans2_encode(const enc_band_tok* tok, size_t blocks,
     uint32_t dc_model = TC_RANS2_DC_NONE;
     const double dc_none_cost = rans2_rows_cost(dc_hist, 1u, TC_RANS_DC_SYMS)
                               + 8.0 * (double)TC_RANS_DC_SYMS;
-    const double dc_prev_cost = rans2_rows_cost(joints.dc_prev, TC_RANS2_DC_CTX,
+    const double dc_prev_cost = rans2_rows_cost(joints->dc_prev, TC_RANS2_DC_CTX,
                                                 TC_RANS_DC_SYMS)
                               + 8.0 * (double)(TC_RANS2_DC_CTX * TC_RANS_DC_SYMS);
     if (dc_prev_cost < dc_none_cost) {
@@ -2339,7 +2457,7 @@ static int32_t color_tokens_rans2_encode(const enc_band_tok* tok, size_t blocks,
     tc_rans_model dc_m[TC_RANS2_DC_CTX];
     tc_rans_model lvl_m[TC_RANS2_PREV_CTX];
     tc_rans_model run_m;
-    const uint32_t* dc_rows = dc_model == TC_RANS2_DC_PREV ? joints.dc_prev : dc_hist;
+    const uint32_t* dc_rows = dc_model == TC_RANS2_DC_PREV ? joints->dc_prev : dc_hist;
     for (uint32_t c = 0u; c < dc_ctx_n; ++c) {
         tc_rans2_row_encode(prefix + off, TC_RANS_DC_SYMS,
                             dc_rows + (size_t)c * TC_RANS_DC_SYMS);
@@ -2351,8 +2469,8 @@ static int32_t color_tokens_rans2_encode(const enc_band_tok* tok, size_t blocks,
     int32_t rc = tc_rans2_row_decode(prefix + off, TC_RANS_RUN_SYMS, &run_m);
     if (rc != TC_OK) { return rc; }
     off += TC_RANS_RUN_SYMS;
-    const uint32_t* lvl_rows = lvl_model == TC_RANS2_LVL_POS ? joints.lvl_pos
-                             : (lvl_model == TC_RANS2_LVL_PREV ? joints.lvl_prev
+    const uint32_t* lvl_rows = lvl_model == TC_RANS2_LVL_POS ? joints->lvl_pos
+                             : (lvl_model == TC_RANS2_LVL_PREV ? joints->lvl_prev
                                                                : lvl_hist);
     for (uint32_t c = 0u; c < lvl_ctx_n; ++c) {
         tc_rans2_row_encode(prefix + off, TC_RANS_LVL_SYMS,
@@ -2363,28 +2481,15 @@ static int32_t color_tokens_rans2_encode(const enc_band_tok* tok, size_t blocks,
     }
 
     TC_R2E_STAGE(2);
-    /* S4（速度计划 P1）：per-model per-symbol 快除表——与模型同源同寿命
-     * （除数 = freq[sym]；freq 0 槽不可编码，垫 d=1 不达）。每 slice 约
-     * 349 次 init（≈µs 级），换后向环每符号一次 u32 idiv 为 128-bit
-     * mulhi（P0：tc_rans_put 占 band 时间 41%）。 */
-    tc_fastdiv dc_fd[TC_RANS2_DC_CTX][TC_RANS_DC_SYMS];
-    tc_fastdiv lvl_fd[TC_RANS2_PREV_CTX][TC_RANS_LVL_SYMS];
-    tc_fastdiv run_fd[TC_RANS_RUN_SYMS];
+    tc_rans_enc_symbol dc_symbols[TC_RANS2_DC_CTX][TC_RANS_DC_SYMS];
+    tc_rans_enc_symbol lvl_symbols[TC_RANS2_PREV_CTX][TC_RANS_LVL_SYMS];
+    tc_rans_enc_symbol run_symbols[TC_RANS_RUN_SYMS];
     for (uint32_t c = 0u; c < dc_ctx_n; ++c) {
-        for (uint32_t s = 0u; s < TC_RANS_DC_SYMS; ++s) {
-            const uint32_t d = dc_m[c].freq[s] != 0u ? dc_m[c].freq[s] : 1u;
-            tc_fastdiv_init(d, &dc_fd[c][s]);
-        }
+        rans2_enc_symbols_init(dc_symbols[c], &dc_m[c]);
     }
-    for (uint32_t s = 0u; s < TC_RANS_RUN_SYMS; ++s) {
-        const uint32_t d = run_m.freq[s] != 0u ? run_m.freq[s] : 1u;
-        tc_fastdiv_init(d, &run_fd[s]);
-    }
+    rans2_enc_symbols_init(run_symbols, &run_m);
     for (uint32_t c = 0u; c < lvl_ctx_n; ++c) {
-        for (uint32_t s = 0u; s < TC_RANS_LVL_SYMS; ++s) {
-            const uint32_t d = lvl_m[c].freq[s] != 0u ? lvl_m[c].freq[s] : 1u;
-            tc_fastdiv_init(d, &lvl_fd[c][s]);
-        }
+        rans2_enc_symbols_init(lvl_symbols[c], &lvl_m[c]);
     }
 
     /* 后缀位总数与 scratch 上界：与 rans 同式（符号数/后缀位不因上下文变） */
@@ -2395,140 +2500,32 @@ static int32_t color_tokens_rans2_encode(const enc_band_tok* tok, size_t blocks,
     for (uint32_t s = 2u; s < TC_RANS_LVL_SYMS; ++s) {
         suffix_bits += (uint64_t)lvl_hist[s] * (uint64_t)(s - 1u);
     }
-    const uint64_t ops = 2ull * (uint64_t)blocks + 2ull * (uint64_t)tok->token_count
-                       + suffix_bits;
-    const size_t cap = (size_t)(2ull * ops + 8ull);
-    uint8_t* scratch = enc_scratch_acquire(es, slot, cap);
-    if (scratch == NULL) {
-        tc_set_error(TC_ERR_OUT_OF_MEMORY, "rans2 scratch %zu bytes", cap);
-        return TC_ERR_OUT_OF_MEMORY;
-    }
+    uint8_t* scratch_end;
+    rc = rans2_scratch_acquire(es, slot, blocks, tok->token_count, suffix_bits, &scratch_end);
+    if (rc != TC_OK) { return rc; }
     TC_R2E_STAGE(3);
-    tc_rans_enc enc;
-    tc_rans_enc_init(&enc, scratch, cap);
-
-    /* 后向遍历（解码正向序的严格倒序）。上下文回放：
-     *  - D1：块 b 的 ctx = 首块?0:桶(前块 dc 类)——dc_m 数组直查；
-     *  - L4：块内前向扫描预算各对 zigzag 位置——仅 POS 模型需要
-     *    （NONE/PREV 不再支付该前缀和遍，S5）；
-     *  - L2：编码对 p 的前向邻居 p−1 即后向游走的"上一已编码对"——
-     *    p==0 为块首，编码完一对更新 prev_cat。
-     * S5：按 lvl_model 专化块内对环——模型分支/argmin 双精度比较提出
-     * 环外（每块一次分派），x 值语义引擎见上；位流与原
-     * tc_rans_put_fast 环逐位一致。 */
-    uint32_t x = enc.x;
-    size_t pi = (size_t)tok->token_count;
-    for (size_t b = blocks; b-- > 0u;) {
-        const uint32_t np = tok->npair[b];
-        pi -= np;
-        x = rans2_put_x(x, &enc, run_m.freq[63u], run_m.cum[63u], run_fd[63u],
-                        &rc);
-        if (rc != TC_OK) { goto done; }
-        if (lvl_model == TC_RANS2_LVL_POS) {
-            uint8_t pos_block[63];
-            uint32_t prev = 0u;
-            for (uint32_t p = 0u; p < np; ++p) {
-                prev += tok->run[pi + p] + 1u;
-                pos_block[p] = (uint8_t)prev;
-            }
-            for (uint32_t p = np; p-- > 0u;) {
-                const uint32_t lm = tok->lvl_m[pi + p];
-                const uint32_t lsym = tc_vlc_bitlen32(lm);
-                x = rans2_put_suffix_x(x, &enc, lsym, lm, &rc);
-                if (rc != TC_OK) { goto done; }
-                const uint32_t lc = tc_rans2_pos_ctx(pos_block[p]);
-                                                x = rans2_put_x(x, &enc, lvl_m[lc].freq[lsym], lvl_m[lc].cum[lsym],
-                                lvl_fd[lc][lsym], &rc);
-                if (rc != TC_OK) { goto done; }
-                const uint32_t r = tok->run[pi + p];
-                x = rans2_put_x(x, &enc, run_m.freq[r], run_m.cum[r], run_fd[r],
-                                &rc);
-                if (rc != TC_OK) { goto done; }
-            }
-        } else if (lvl_model == TC_RANS2_LVL_PREV) {
-            for (uint32_t p = np; p-- > 0u;) {
-                const uint32_t lm = tok->lvl_m[pi + p];
-                const uint32_t lsym = tc_vlc_bitlen32(lm);
-                x = rans2_put_suffix_x(x, &enc, lsym, lm, &rc);
-                if (rc != TC_OK) { goto done; }
-                /* 前 lvl 上下文 = 前向邻居 p−1 的类（后向游走中尚未编码）——
-                 * 直接数组回查，勿用游走状态（那是 p+1） */
-                const uint32_t lc = tc_rans2_prevlvl_ctx(
-                    p != 0u ? tc_vlc_bitlen32(tok->lvl_m[pi + p - 1u]) : 0u,
-                    p != 0u);
-                                                x = rans2_put_x(x, &enc, lvl_m[lc].freq[lsym], lvl_m[lc].cum[lsym],
-                                lvl_fd[lc][lsym], &rc);
-                if (rc != TC_OK) { goto done; }
-                const uint32_t r = tok->run[pi + p];
-                x = rans2_put_x(x, &enc, run_m.freq[r], run_m.cum[r], run_fd[r],
-                                &rc);
-                if (rc != TC_OK) { goto done; }
-            }
-        } else {
-            for (uint32_t p = np; p-- > 0u;) {
-                const uint32_t lm = tok->lvl_m[pi + p];
-                const uint32_t lsym = tc_vlc_bitlen32(lm);
-                x = rans2_put_suffix_x(x, &enc, lsym, lm, &rc);
-                if (rc != TC_OK) { goto done; }
-                                x = rans2_put_x(x, &enc, lvl_m[0u].freq[lsym], lvl_m[0u].cum[lsym],
-                                lvl_fd[0u][lsym], &rc);
-                if (rc != TC_OK) { goto done; }
-                const uint32_t r = tok->run[pi + p];
-                x = rans2_put_x(x, &enc, run_m.freq[r], run_m.cum[r], run_fd[r],
-                                &rc);
-                if (rc != TC_OK) { goto done; }
-            }
-        }
-        const uint32_t dcm = tok->dc_m[b];
-        const uint32_t dsym = tc_vlc_bitlen32(dcm);
-        x = rans2_put_suffix_x(x, &enc, dsym, dcm, &rc);
-        if (rc != TC_OK) { goto done; }
-        const uint32_t dprev_cat = b != 0u ? tc_vlc_bitlen32(tok->dc_m[b - 1u]) : 0u;
-        const uint32_t dctx = dc_model == TC_RANS2_DC_PREV
-            ? tc_rans2_dc_ctx(dprev_cat, b != 0u) : 0u;
-                x = rans2_put_x(x, &enc, dc_m[dctx].freq[dsym], dc_m[dctx].cum[dsym],
-                        dc_fd[dctx][dsym], &rc);
-        if (rc != TC_OK) { goto done; }
-    }
+    const uint8_t* stream = NULL;
+    const size_t rans_bytes = rans2_emit_reverse(tok, blocks, lvl_model, dc_model,
+                                                dc_symbols, run_symbols, lvl_symbols,
+                                                scratch_end, bw != NULL ? &stream : NULL);
     TC_R2E_STAGE(4);
-    enc.x = x;
-    rc = tc_rans_enc_flush(&enc);
-    if (rc > 0) {
-        const size_t rans_bytes = (size_t)rc;
-        rc = TC_OK;
-        if (bytes_out != NULL) {
-            *bytes_out = off + rans_bytes;
-        }
-        if (bw != NULL) {
-            /* C5：批量字节追加（同上） */
-            rc = tc_bitwriter_put_bytes(bw, prefix, off);
-            if (rc == TC_OK) {
-                rc = tc_bitwriter_put_bytes(bw, scratch, rans_bytes);
-            }
+    if (bytes_out != NULL) {
+        *bytes_out = off + rans_bytes;
+    }
+    if (bw != NULL) {
+        rc = tc_bitwriter_put_bytes(bw, prefix, off);
+        if (rc == TC_OK) {
+            rc = tc_bitwriter_put_bytes(bw, stream, rans_bytes);
         }
     }
-done:
     TC_R2E_STAGE(5);
-    enc.x = x;
     return rc; /* C1：scratch 归槽位池，无每 slice 释放 */
 #undef TC_R2E_STAGE
 }
 
-static int32_t emit_color_tokens_rans2(const enc_band_tok* tok, size_t blocks,
-                                       const uint32_t* dc_hist,
-                                       const uint32_t* run_hist,
-                                       const uint32_t* lvl_hist,
-                                       tc_bitwriter* bw, enc_shared* es,
-                                       uint32_t slot)
-{
-    return color_tokens_rans2_encode(tok, blocks, dc_hist, run_hist, lvl_hist,
-                                     bw, NULL, es, slot);
-}
-
-/* V8 批 0 实验专用：给定（已构建）模型的流发射——与
- * color_tokens_rans2_encode 的后向环/flush 逐位同构，仅模型来源改为
- * 参数（瓦片聚合表模拟；生产路径不调用）。返回流字节数（含 4B 终态），
- * 不含前缀表；suffix_bits 从 token 直导（cat = bitlen，与 hist 同值）。 */
+/* Emit a stream using supplied tile models for V8 or its size estimator.
+ * A requested stream view remains valid until the slot scratch is reused.
+ * The byte count includes the final state and excludes the model table. */
 static int32_t rans2_encode_stream_with_models(const enc_band_tok* tok,
                                                size_t blocks,
                                                uint32_t lvl_model,
@@ -2537,31 +2534,24 @@ static int32_t rans2_encode_stream_with_models(const enc_band_tok* tok,
                                                const tc_rans_model* run_m,
                                                const tc_rans_model* lvl_m,
                                                enc_shared* es, uint32_t slot,
+                                               const uint8_t** stream_data,
                                                size_t* stream_out)
 {
     const uint32_t lvl_ctx_n = lvl_model == TC_RANS2_LVL_POS ? TC_RANS2_POS_CTX
                              : (lvl_model == TC_RANS2_LVL_PREV ? TC_RANS2_PREV_CTX
                                                                : 1u);
     const uint32_t dc_ctx_n = dc_model == TC_RANS2_DC_PREV ? TC_RANS2_DC_CTX : 1u;
-    tc_fastdiv dc_fd[TC_RANS2_DC_CTX][TC_RANS_DC_SYMS];
-    tc_fastdiv lvl_fd[TC_RANS2_PREV_CTX][TC_RANS_LVL_SYMS];
-    tc_fastdiv run_fd[TC_RANS_RUN_SYMS];
+    tc_rans_enc_symbol dc_symbols[TC_RANS2_DC_CTX][TC_RANS_DC_SYMS];
+    tc_rans_enc_symbol lvl_symbols[TC_RANS2_PREV_CTX][TC_RANS_LVL_SYMS];
+    tc_rans_enc_symbol run_symbols[TC_RANS_RUN_SYMS];
     for (uint32_t c = 0u; c < dc_ctx_n; ++c) {
-        for (uint32_t s = 0u; s < TC_RANS_DC_SYMS; ++s) {
-            const uint32_t d = dc_m[c].freq[s] != 0u ? dc_m[c].freq[s] : 1u;
-            tc_fastdiv_init(d, &dc_fd[c][s]);
-        }
+        rans2_enc_symbols_init(dc_symbols[c], &dc_m[c]);
     }
-    for (uint32_t s = 0u; s < TC_RANS_RUN_SYMS; ++s) {
-        const uint32_t d = run_m->freq[s] != 0u ? run_m->freq[s] : 1u;
-        tc_fastdiv_init(d, &run_fd[s]);
-    }
+    rans2_enc_symbols_init(run_symbols, run_m);
     for (uint32_t c = 0u; c < lvl_ctx_n; ++c) {
-        for (uint32_t s = 0u; s < TC_RANS_LVL_SYMS; ++s) {
-            const uint32_t d = lvl_m[c].freq[s] != 0u ? lvl_m[c].freq[s] : 1u;
-            tc_fastdiv_init(d, &lvl_fd[c][s]);
-        }
+        rans2_enc_symbols_init(lvl_symbols[c], &lvl_m[c]);
     }
+
     uint64_t suffix_bits = 0u;
     {
         size_t pi = 0u;
@@ -2576,97 +2566,14 @@ static int32_t rans2_encode_stream_with_models(const enc_band_tok* tok,
             pi += np;
         }
     }
-    const uint64_t ops = 2ull * (uint64_t)blocks + 2ull * (uint64_t)tok->token_count
-                       + suffix_bits;
-    const size_t cap = (size_t)(2ull * ops + 8ull);
-    uint8_t* scratch = enc_scratch_acquire(es, slot, cap);
-    if (scratch == NULL) {
-        tc_set_error(TC_ERR_OUT_OF_MEMORY, "rans2 sim scratch %zu bytes", cap);
-        return TC_ERR_OUT_OF_MEMORY;
-    }
-    tc_rans_enc enc;
-    tc_rans_enc_init(&enc, scratch, cap);
-    int32_t rc = TC_OK;
-    uint32_t x = enc.x;
-    size_t pi = (size_t)tok->token_count;
-    for (size_t b = blocks; b-- > 0u;) {
-        const uint32_t np = tok->npair[b];
-        pi -= np;
-                x = rans2_put_x(x, &enc, run_m->freq[63u], run_m->cum[63u], run_fd[63u],
-                        &rc);
-        if (rc != TC_OK) { goto done; }
-        if (lvl_model == TC_RANS2_LVL_POS) {
-            uint8_t pos_block[63];
-            uint32_t prev = 0u;
-            for (uint32_t p = 0u; p < np; ++p) {
-                prev += tok->run[pi + p] + 1u;
-                pos_block[p] = (uint8_t)prev;
-            }
-            for (uint32_t p = np; p-- > 0u;) {
-                const uint32_t lm = tok->lvl_m[pi + p];
-                const uint32_t lsym = tc_vlc_bitlen32(lm);
-                x = rans2_put_suffix_x(x, &enc, lsym, lm, &rc);
-                if (rc != TC_OK) { goto done; }
-                const uint32_t lc = tc_rans2_pos_ctx(pos_block[p]);
-                                                x = rans2_put_x(x, &enc, lvl_m[lc].freq[lsym], lvl_m[lc].cum[lsym],
-                                lvl_fd[lc][lsym], &rc);
-                if (rc != TC_OK) { goto done; }
-                const uint32_t r = tok->run[pi + p];
-                                x = rans2_put_x(x, &enc, run_m->freq[r], run_m->cum[r], run_fd[r],
-                                &rc);
-                if (rc != TC_OK) { goto done; }
-            }
-        } else if (lvl_model == TC_RANS2_LVL_PREV) {
-            for (uint32_t p = np; p-- > 0u;) {
-                const uint32_t lm = tok->lvl_m[pi + p];
-                const uint32_t lsym = tc_vlc_bitlen32(lm);
-                x = rans2_put_suffix_x(x, &enc, lsym, lm, &rc);
-                if (rc != TC_OK) { goto done; }
-                const uint32_t lc = tc_rans2_prevlvl_ctx(
-                    p != 0u ? tc_vlc_bitlen32(tok->lvl_m[pi + p - 1u]) : 0u,
-                    p != 0u);
-                                x = rans2_put_x(x, &enc, lvl_m[lc].freq[lsym], lvl_m[lc].cum[lsym],
-                                lvl_fd[lc][lsym], &rc);
-                if (rc != TC_OK) { goto done; }
-                const uint32_t r = tok->run[pi + p];
-                                x = rans2_put_x(x, &enc, run_m->freq[r], run_m->cum[r], run_fd[r],
-                                &rc);
-                if (rc != TC_OK) { goto done; }
-            }
-        } else {
-            for (uint32_t p = np; p-- > 0u;) {
-                const uint32_t lm = tok->lvl_m[pi + p];
-                const uint32_t lsym = tc_vlc_bitlen32(lm);
-                x = rans2_put_suffix_x(x, &enc, lsym, lm, &rc);
-                if (rc != TC_OK) { goto done; }
-                x = rans2_put_x(x, &enc, lvl_m[0u].freq[lsym], lvl_m[0u].cum[lsym],
-                                lvl_fd[0u][lsym], &rc);
-                if (rc != TC_OK) { goto done; }
-                const uint32_t r = tok->run[pi + p];
-                                x = rans2_put_x(x, &enc, run_m->freq[r], run_m->cum[r], run_fd[r],
-                                &rc);
-                if (rc != TC_OK) { goto done; }
-            }
-        }
-        const uint32_t dcm = tok->dc_m[b];
-        const uint32_t dsym = tc_vlc_bitlen32(dcm);
-        x = rans2_put_suffix_x(x, &enc, dsym, dcm, &rc);
-        if (rc != TC_OK) { goto done; }
-        const uint32_t dprev_cat = b != 0u ? tc_vlc_bitlen32(tok->dc_m[b - 1u]) : 0u;
-        const uint32_t dctx = dc_model == TC_RANS2_DC_PREV
-            ? tc_rans2_dc_ctx(dprev_cat, b != 0u) : 0u;
-        x = rans2_put_x(x, &enc, dc_m[dctx].freq[dsym], dc_m[dctx].cum[dsym],
-                        dc_fd[dctx][dsym], &rc);
-        if (rc != TC_OK) { goto done; }
-    }
-    enc.x = x;
-    rc = tc_rans_enc_flush(&enc);
-    if (rc > 0) {
-        *stream_out = (size_t)rc;
-        rc = TC_OK;
-    }
-done:
-    return rc;
+    uint8_t* scratch_end;
+    const int32_t rc = rans2_scratch_acquire(es, slot, blocks, tok->token_count,
+                                             suffix_bits, &scratch_end);
+    if (rc != TC_OK) { return rc; }
+    *stream_out = rans2_emit_reverse(tok, blocks, lvl_model, dc_model,
+                                     dc_symbols, run_symbols, lvl_symbols,
+                                     scratch_end, stream_data);
+    return TC_OK;
 }
 
 /* V8 批 0 实验专用：生产同构的模型选择镜像（严格复制
@@ -2792,7 +2699,7 @@ static void tc_rdo_refine(uint64_t* nz_io, int32_t q_nat[64], const int32_t* F,
         const int64_t f = (int64_t)F[nat];
         const int64_t e0 = f - (int64_t)l * Q;
         const double lam = lam_k * (double)Q * (double)Q;
-        const uint32_t r0 = rdo_cat_bits(lvll, tc_rice_map_signed(l));
+        const uint32_t r0 = rdo_cat_bits(lvll, tc_rice_map_signed_inline(l));
         /* 前后存活邻居（run 的当前真实值由存活邻居间距决定） */
         int32_t ia = (int32_t)i - 1;
         while (ia >= 0 && alive[ia] == 0u) { --ia; }
@@ -2809,7 +2716,7 @@ static void tc_rdo_refine(uint64_t* nz_io, int32_t q_nat[64], const int32_t* F,
             const int64_t ec = f - (int64_t)lc * Q;
             const double dd = (double)(ec * ec - e0 * e0);
             const double dr = (double)((int64_t)rdo_cat_bits(
-                lvll, tc_rice_map_signed(lc)) - (int64_t)r0);
+                lvll, tc_rice_map_signed_inline(lc)) - (int64_t)r0);
             const double g = -(dd + lam * dr);
             if (g > best_gain) { best_gain = g; best_l = lc; }
         }
@@ -2888,7 +2795,7 @@ static int32_t fill_color_band_from_f(const topos_frame_header* fh, const int32_
             int has_top = by > 0u ? 1 : 0;
             int32_t pred = tc_dc_predict(has_left, dc_b[bx > 0u ? bx - 1u : 0u],
                                          has_top, dc_a[bx]);
-            uint32_t dcm = tc_rice_map_signed(qn[0] - pred);
+            uint32_t dcm = tc_rice_map_signed_inline(qn[0] - pred);
             if (dcm > TC_RICE_M_MAX_DC_BD16) {
                 dcm = TC_RICE_M_MAX_DC_BD16;
                 domain_violation = 1u;
@@ -2908,7 +2815,7 @@ static int32_t fill_color_band_from_f(const topos_frame_header* fh, const int32_
             uint32_t prev = 0u;
             while (nz != 0u) {
                 const uint32_t pos = tc_ctz64(nz) + 1u;
-                uint32_t lm = tc_rice_map_signed(qn[kTcZigzag[pos]]);
+                uint32_t lm = tc_rice_map_signed_inline(qn[kTcZigzag[pos]]);
                 if (lm > TC_RICE_M_MAX_AC_LEVEL_BD16) {
                     lm = TC_RICE_M_MAX_AC_LEVEL_BD16;
                     domain_violation = 1u;
@@ -2996,7 +2903,7 @@ static void fill_alpha_residuals(const topos_frame_header* fh, const uint16_t* c
             if (res != 0) {
                 sum_run += run;
                 cnt_run++;
-                sum_level += tc_rice_map_signed(res);
+                sum_level += tc_rice_map_signed_inline(res);
                 cnt_level++;
                 run = 0u;
             } else {
@@ -3667,7 +3574,7 @@ int32_t tc_dev_rans2_tile_sim(uint32_t tile_rows, uint32_t seg_blocks,
         /* A 锚：生产 payload（逐带精确表）+ 镜像重放差分 */
         size_t payload = 0u;
         rc = color_tokens_rans2_encode(&tok, blocks, dc_hist, run_hist,
-                                       lvl_hist, NULL, &payload, &es, 0u);
+                                       lvl_hist, NULL, &payload, &es, 0u, &joints);
         if (rc != TC_OK) { goto done; }
         uint32_t lvl_model = 0u;
         uint32_t dc_model = 0u;
@@ -3698,7 +3605,7 @@ int32_t tc_dev_rans2_tile_sim(uint32_t tile_rows, uint32_t seg_blocks,
         size_t stream = 0u;
         rc = rans2_encode_stream_with_models(&tok, blocks, lvl_model, dc_model,
                                              dc_m, &run_m, lvl_m, &es, 0u,
-                                             &stream);
+                                             NULL, &stream);
         if (rc != TC_OK) { goto done; }
         const size_t prefix = 1u + (size_t)dc_ctx_n * TC_RANS_DC_SYMS
                             + TC_RANS_RUN_SYMS
@@ -3786,7 +3693,7 @@ int32_t tc_dev_rans2_tile_sim(uint32_t tile_rows, uint32_t seg_blocks,
         rc = rans2_encode_stream_with_models(&tok, blocks, tm->lvl_model,
                                              tm->dc_model, tm->dc_m,
                                              &tm->run_m, tm->lvl_m, &es, 0u,
-                                             &stream);
+                                             NULL, &stream);
         if (rc != TC_OK) { goto done; }
         out->b_stream += stream;
     }
@@ -3905,7 +3812,7 @@ static int32_t v8_tokenize_segment(const int32_t* qtile, uint32_t qtile_r0,
                                            i != 0u ? seg_dc[i - 1u] : 0,
                                            has_top,
                                            seg_dc[i >= cols ? i - cols : 0u]);
-        uint32_t dcm = tc_rice_map_signed(q[0] - pred);
+        uint32_t dcm = tc_rice_map_signed_inline(q[0] - pred);
         if (dcm > TC_RICE_M_MAX_DC_BD16) {
             dcm = TC_RICE_M_MAX_DC_BD16;
             domain_violation = 1u;
@@ -3917,7 +3824,7 @@ static int32_t v8_tokenize_segment(const int32_t* qtile, uint32_t qtile_r0,
         uint32_t prev = 0u;
         while (nz != 0u) {
             const uint32_t pos = tc_ctz64(nz) + 1u;
-            uint32_t lm = tc_rice_map_signed(q[kTcZigzag[pos]]);
+            uint32_t lm = tc_rice_map_signed_inline(q[kTcZigzag[pos]]);
             if (lm > TC_RICE_M_MAX_AC_LEVEL_BD16) {
                 lm = TC_RICE_M_MAX_AC_LEVEL_BD16;
                 domain_violation = 1u;
@@ -4099,11 +4006,12 @@ static int32_t v8_encode_plane(enc_shared* e, uint32_t plane,
             if (rc != TC_OK) { break; }
             enc_band_tok sview;
             v8_seg_view(seg_tok, nb, &sview);
+            const uint8_t* stream_data = NULL;
             size_t stream_len = 0u;
             rc = rans2_encode_stream_with_models(&sview, nb,
                                                  tm.lvl_model, tm.dc_model,
                                                  tm.dc_m, &tm.run_m, tm.lvl_m,
-                                                 &ves, 0u, &stream_len);
+                                                 &ves, 0u, &stream_data, &stream_len);
             if (rc != TC_OK) { goto done_plane; }
             if (streams_len + stream_len > streams_cap) {
                 size_t ncap = streams_cap != 0u ? streams_cap * 2u : (size_t)1u << 20;
@@ -4117,7 +4025,7 @@ static int32_t v8_encode_plane(enc_shared* e, uint32_t plane,
                 streams = ns;
                 streams_cap = ncap;
             }
-            memcpy(streams + streams_len, ves.slot_scratch[0], stream_len);
+            memcpy(streams + streams_len, stream_data, stream_len);
             uint8_t* de = dir + (size_t)s2 * TC_V8_DIR_ENTRY_BYTES;
             tc_store_be32(de, (uint32_t)streams_len);
             tc_store_be32(de + 4u, (uint32_t)stream_len);
@@ -4462,7 +4370,7 @@ static int32_t v8_decode_segment_q(const uint8_t* stream, size_t len,
                 return TC_ERR_MALFORMED;
             }
             const uint32_t natural = kTcZigzag[idx];
-            blk[natural] = tc_rice_unmap_signed(m);
+            blk[natural] = tc_rice_unmap_signed_inline(m);
             rowmask |= 1u << (natural >> 3);
             prev_cat = cat;
             has_prev = 1;
@@ -5028,7 +4936,13 @@ static void enc_band_job(void* vctx)
     tc_bitwriter_reset(bw);
     int32_t rc;
     uint64_t t0 = prof ? tc_profile_now_ns() : 0u;
-    if (is_alpha_plane(t->fh, t->plane)) {
+    if (is_alpha_plane(t->fh, t->plane) && t->es->compact_alpha) {
+        const uint32_t width = t->fh->plane_coded_w[3];
+        sh.k3 = 1u;
+        sh.qp_delta_biased = 64u;
+        rc = tc_compact_alpha_encode(bw, t->coded + (size_t)t->y0 * 8u * width,
+                                     width, t->h * 8u, (uint8_t*)s->rbuf);
+    } else if (is_alpha_plane(t->fh, t->plane)) {
         uint32_t k1 = 0u, k2 = 0u;
         fill_alpha_residuals(t->fh, t->coded, s->rbuf, t->y0, t->h, &k1, &k2);
         sh.k1 = (uint8_t)k1;
@@ -5074,6 +4988,7 @@ static void enc_band_job(void* vctx)
             uint32_t* dc_hist_p = (vlc != 0u || rans != 0u || rans2 != 0u) ? dc_hist_vlc : NULL;
             uint32_t* run_hist_p = (vlc != 0u || rans != 0u || rans2 != 0u) ? run_hist_vlc : NULL;
             uint32_t* lvl_hist_p = (vlc != 0u || rans != 0u || rans2 != 0u) ? lvl_hist_vlc : NULL;
+            rans2_joints joints;
             if (t->fsrc != NULL) {
                 rc = fill_color_band_from_f(t->fh, t->fsrc, t->plane, t->qctx, &s->tok,
                                        s->dc_a, s->dc_b, t->y0, t->h, &k1, &k2, &k3,
@@ -5083,7 +4998,8 @@ static void enc_band_job(void* vctx)
             } else {
                 rc = fill_color_band_tokens(t->fh, t->coded, t->plane, t->qctx, &s->tok,
                                        s->dc_a, s->dc_b, t->y0, t->h, &k1, &k2, &k3,
-                                       dc_hist_p, run_hist_p, lvl_hist_p);
+                                       dc_hist_p, run_hist_p, lvl_hist_p,
+                                       rans2 != 0u ? &joints : NULL);
             }
             if (rc != TC_OK) { t->rc = rc; return; }
             size_t nblocks = (size_t)t->h * t->fh->plane_block_cols[t->plane];
@@ -5121,9 +5037,10 @@ static void enc_band_job(void* vctx)
                                          t->fh->plane_block_cols[t->plane],
                                          t->es->slice_rows, &s->tok, t->qctx);
                 }
-                rc = emit_color_tokens_rans2(&s->tok, nblocks, dc_hist_vlc,
-                                             run_hist_vlc, lvl_hist_vlc, bw,
-                                             t->es, t->slot_idx);
+                rc = color_tokens_rans2_encode(&s->tok, nblocks, dc_hist_vlc,
+                                              run_hist_vlc, lvl_hist_vlc, bw,
+                                              NULL, t->es, t->slot_idx,
+                                              t->fsrc == NULL ? &joints : NULL);
                 if (rc != TC_OK) { t->rc = rc; return; }
                 goto emit_done;
             }
@@ -5258,8 +5175,7 @@ static int32_t enc_encode_plane_opt(enc_shared* e, uint32_t p, int use_fcache,
             const int32_t ceiling = (int32_t)tc_qp_eff_ceiling(fh->qp_base);
             if (qp_eff > ceiling) { qp_eff = ceiling; }
         }
-        tc_quant_ctx_init_bd_tbl(&qctx, qm, (uint32_t)qp_eff, fh->bit_depth,
-                                 tc_qtbl_of_flags(fh->flags));
+        enc_quant_ctx_init(e, &qctx, qm, (uint32_t)qp_eff);
     }
 
     /* band 划分与顺序版一致：y0 += slice_rows */
@@ -5269,7 +5185,7 @@ static int32_t enc_encode_plane_opt(enc_shared* e, uint32_t p, int use_fcache,
     /* worker 槽位（R6 常驻）：slot0 复用 enc_shared 缓冲本体；1..nw−1 借用
      * 常驻槽位缓冲（enc_slots_reserve 预备，grow-only 跨迭代/帧复用）；
      * 条带 i%nw 绑定使同槽任务串行（不变量与阶段 9 相同） */
-    uint32_t nw_alloc = (uint32_t)tc_dev_thread_count();
+    uint32_t nw_alloc = enc_worker_count(e);
     if (nw_alloc > bands) { nw_alloc = bands; }
     if (nw_alloc > (uint32_t)TC_SLICE_MAX_THREADS) { nw_alloc = (uint32_t)TC_SLICE_MAX_THREADS; }
     if (nw_alloc > e->slot_n) { nw_alloc = e->slot_n; } /* OOM 退化：用已就绪槽位 */
@@ -5448,8 +5364,7 @@ static int32_t enc_band_pass_all(enc_shared* e, uint32_t plane_end, int use_fcac
                 if (qe > ceiling) { qe = ceiling; }
             }
             qp_eff[p] = qe;
-            tc_quant_ctx_init_bd_tbl(&qctx[p], qm, (uint32_t)qe, fh->bit_depth,
-                                 tc_qtbl_of_flags(fh->flags));
+            enc_quant_ctx_init(e, &qctx[p], qm, (uint32_t)qe);
         }
         uint32_t rows = fh->plane_block_rows[p];
         uint32_t bands = (rows + e->slice_rows - 1u) / e->slice_rows;
@@ -5457,7 +5372,7 @@ static int32_t enc_band_pass_all(enc_shared* e, uint32_t plane_end, int use_fcac
         if (bands > max_bands) { max_bands = bands; }
     }
 
-    uint32_t nw_alloc = (uint32_t)tc_dev_thread_count();
+    uint32_t nw_alloc = enc_worker_count(e);
     if (nw_alloc > max_bands) { nw_alloc = max_bands; }
     if (nw_alloc > (uint32_t)TC_SLICE_MAX_THREADS) { nw_alloc = (uint32_t)TC_SLICE_MAX_THREADS; }
     if (nw_alloc > e->slot_n) { nw_alloc = e->slot_n; } /* OOM 退化：用已就绪槽位 */
@@ -5514,8 +5429,7 @@ static int32_t enc_band_pass_all(enc_shared* e, uint32_t plane_end, int use_fcac
                 if ((uint32_t)qev > tc_qp_eff_ceiling(e->fh.qp_base)) {
                     qev = (int32_t)tc_qp_eff_ceiling(e->fh.qp_base);
                 }
-                tc_quant_ctx_init_bd_tbl(&aq_v[p][d], qmp, (uint32_t)qev, e->fh.bit_depth,
-                                         tc_qtbl_of_flags(e->fh.flags));
+                enc_quant_ctx_init(e, &aq_v[p][d], qmp, (uint32_t)qev);
             }
         }
         aq_v_ok = 1;
@@ -5739,6 +5653,7 @@ static int32_t enc_frame_setup(enc_shared* e, const topos_frame_config* cfg,
     }
 
     e->in = input;
+    e->compact_alpha = cfg->reserved[7] == TC_ENCODE_COMPACT_ALPHA;
     e->slice_rows = cfg_slice_rows(cfg);
     e->qp_delta_luma = cfg->qp_delta_luma;
     e->qp_delta_chroma = cfg->qp_delta_chroma;
@@ -5747,6 +5662,8 @@ static int32_t enc_frame_setup(enc_shared* e, const topos_frame_config* cfg,
      * TRAW（pf=3）冻结关闭：单色相位平面无色度语义（计划 §3.1/风险登记）。 */
     e->aq_on = (cfg->reserved[1] == 1u && cfg->pixel_format != 3u) ? 1 : 0;
     e->rdo_on = (cfg->reserved[2] == 1u) ? 1 : 0;
+    e->ac_deadzone_eighth = cfg->reserved[0] == 8u &&
+                           cfg->reserved[6] == TC_ENCODE_AC_DEADZONE_EIGHTH;
     /* V8（em==9）参数：reserved[3]/[4] 覆盖段/瓦片粒度（0 = 批 0 默认档）。
      * V9（em==10）/ V7-R3（em==11）：reserved[3]/[4]/[5] = frame_type/
      * gop_id/ref_distance（GOP 序列输入，非粒度）——段/瓦片粒度恒取
@@ -5970,8 +5887,21 @@ static int32_t m7_final(enc_shared* e, uint32_t qp, uint8_t* out, size_t out_cap
 int32_t tc_frame_encode(const topos_frame_config* cfg, const topos_frame_input* input,
                         uint8_t* out, size_t out_cap, topos_frame_stats* stats)
 {
+    return tc_frame_encode_with_workers(cfg, input, out, out_cap, stats, 0u);
+}
+
+int32_t tc_frame_encode_with_workers(const topos_frame_config* cfg,
+                                      const topos_frame_input* input,
+                                      uint8_t* out, size_t out_cap,
+                                      topos_frame_stats* stats, uint32_t workers)
+{
+    if (workers > 32u) {
+        tc_set_error(TC_ERR_INVALID_ARGUMENT, "slice worker limit exceeds 32");
+        return TC_ERR_INVALID_ARGUMENT;
+    }
     enc_loan loan;
     enc_shared* e = enc_loan_acquire(&loan);
+    e->worker_limit = workers > TC_SLICE_MAX_THREADS ? TC_SLICE_MAX_THREADS : workers;
     e->self_check = 1; /* plain 编码：每次输出都过完整结构自检（§11.5，行为不变） */
     int32_t rc;
     if (cfg != NULL && (cfg->reserved[1] == 1u || cfg->reserved[2] == 1u)
@@ -6013,6 +5943,7 @@ int32_t tc_frame_encode(const topos_frame_config* cfg, const topos_frame_input* 
     } else {
         rc = frame_encode_shared(e, cfg, input, out, out_cap, stats);
     }
+    e->worker_limit = 0u;
     enc_loan_release(&loan);
     return rc;
 }
@@ -6187,7 +6118,7 @@ static int32_t m7_prepare(enc_shared* e, const topos_frame_config* cfg,
                 jobs[ti].ctx = &tasks[ti];
             }
         }
-        uint32_t nw = (uint32_t)tc_dev_thread_count();
+        uint32_t nw = enc_worker_count(e);
         if (nw > ti) { nw = ti; }
         if (nw > (uint32_t)TC_SLICE_MAX_THREADS) { nw = (uint32_t)TC_SLICE_MAX_THREADS; }
         if (nw < 1u) { nw = 1u; }
@@ -6842,7 +6773,7 @@ static void m7_probe_job(void* vctx)
         size_t payload = 0u;
         t->rc = color_tokens_rans2_encode(&s->tok, (size_t)t->h * (size_t)cols,
                                           dc_hist_vlc, run_hist_vlc, lvl_hist_vlc,
-                                          NULL, &payload, t->es, wslot);
+                                          NULL, &payload, t->es, wslot, NULL);
         if (t->rc == TC_OK) {
             t->slice_bytes = (uint64_t)TC_SLICE_HEADER_SIZE + (uint64_t)payload;
         }
@@ -6903,15 +6834,14 @@ static int32_t m7_probe(enc_shared* e, uint32_t qp, uint32_t* bytes_out)
             if (qp_eff > ceiling) { qp_eff = ceiling; }
         }
         qp_effs[p] = qp_eff;
-        tc_quant_ctx_init_bd_tbl(&qctx[p], qm, (uint32_t)qp_eff, e->fh.bit_depth,
-                                 tc_qtbl_of_flags(e->fh.flags));
+        enc_quant_ctx_init(e, &qctx[p], qm, (uint32_t)qp_eff);
         uint32_t rows = e->fh.plane_block_rows[p];
         uint32_t bands = (rows + e->slice_rows - 1u) / e->slice_rows;
         if (bands == 0u) { bands = 1u; }
         if (bands > max_bands) { max_bands = bands; }
     }
 
-    uint32_t nw_alloc = (uint32_t)tc_dev_thread_count();
+    uint32_t nw_alloc = enc_worker_count(e);
     if (nw_alloc > max_bands) { nw_alloc = max_bands; }
     if (nw_alloc > (uint32_t)TC_SLICE_MAX_THREADS) { nw_alloc = (uint32_t)TC_SLICE_MAX_THREADS; }
     if (nw_alloc > e->slot_n) { nw_alloc = e->slot_n; }
@@ -6953,8 +6883,7 @@ static int32_t m7_probe(enc_shared* e, uint32_t qp, uint32_t* bytes_out)
                 if ((uint32_t)qev > tc_qp_eff_ceiling(qp)) {
                     qev = (int32_t)tc_qp_eff_ceiling(qp);
                 }
-                tc_quant_ctx_init_bd_tbl(&aq_v[p][d], qmp, (uint32_t)qev, e->fh.bit_depth,
-                                         tc_qtbl_of_flags(e->fh.flags));
+                enc_quant_ctx_init(e, &aq_v[p][d], qmp, (uint32_t)qev);
             }
         }
     }
@@ -7977,7 +7906,8 @@ static void conceal_band(uint16_t* dst, size_t stride, uint32_t vis_w, uint32_t 
 {
     uint32_t y0 = block_y0 * 8u;
     uint32_t rows = block_h * 8u;
-    if (rows > vis_h - y0) { rows = vis_h - y0; } /* y0 < vis_h 恒成立（末带） */
+    if (y0 >= vis_h) { return; }
+    if (rows > vis_h - y0) { rows = vis_h - y0; }
     for (uint32_t y = 0u; y < rows; ++y) {
         uint16_t* r = dst + (size_t)(y0 + y) * stride;
         for (uint32_t x = 0u; x < vis_w; ++x) { r[x] = fill; }
@@ -8048,6 +7978,10 @@ void tc_dec_dc_pool_init(dec_dc_pool* pool)
 
 void tc_dec_dc_pool_free(dec_dc_pool* pool)
 {
+    for (uint32_t i = 0u; i < TC_SLICE_MAX_THREADS; ++i) {
+        tc_free(pool->rans_tables[i]);
+        pool->rans_tables[i] = NULL;
+    }
     for (uint32_t i = 0u; i < pool->slots; ++i) {
         tc_free_aligned(pool->prev[i]);
         tc_free_aligned(pool->cur[i]);
@@ -8176,6 +8110,7 @@ static int dec_intra_pool_ensure(dec_intra_pool* pool, uint32_t want_slots,
 }
 
 typedef struct dec_slice_task {
+    const uint16_t* output_lut;
     const topos_frame_header* fh;
     const topos_slice_header* sh;
     const uint8_t* payload;
@@ -8187,6 +8122,9 @@ typedef struct dec_slice_task {
     uint32_t dst_w;       /* 目标输出宽 */
     uint32_t dst_h;       /* 目标输出高 */
     uint8_t scaled;       /* target-size reconstruction */
+    uint8_t filter_slice; /* deblock stripe before it leaves the worker cache */
+    uint8_t has_below; /* next task is an adjacent stripe in this plane */
+    atomic_uint top_arrived; /* one arrival from each side of this stripe's top edge */
     uint8_t coefficient_limit; /* 扫描序低频保留上限 */
     dec_scratch* scratch; /* M10-1：非 NULL 时 alpha 行 + 颜色 DC 行取池槽位 */
     uint32_t worker_slot; /* 池槽位（job 入口按执行线程绑定） */
@@ -8200,6 +8138,71 @@ typedef struct dec_slice_task {
     uint32_t* qcap_Q;     /* A2 差分机：该 slice Q[64] 写入位 */
     uint32_t qcap_gi;     /* A2 差分机：捕获元数据全局序号（稀疏发射用） */
 } dec_slice_task;
+
+static int dec_filter_in_slices(const dec_frame_req* r)
+{
+#if defined(TC_DB_TUNE)
+    (void)r;
+    return 0;
+#else
+    const topos_frame_header* fh = &r->view->fh;
+    const int half = r->scaled && r->target_width * 2u == fh->visible_width &&
+                     r->target_height * 2u == fh->visible_height &&
+                     fh->visible_width % 16u == 0u && fh->visible_height % 8u == 0u;
+    return (!r->scaled || half) && r->no_deblock == 0u && (fh->flags & 0x0004u) != 0u &&
+        s_dev_qcap_on == 0 && fh->version_major == 7u && fh->entropy_mode == 7u &&
+        fh->pixel_format == 0u && fh->bit_depth == 10u &&
+        (uint64_t)fh->visible_width * fh->visible_height >= 64u * 1024u;
+#endif
+}
+
+static void dec_slice_filter(const dec_slice_task* t, int boundary_only)
+{
+    const topos_frame_header* fh = t->fh;
+    const tc_deblock_plane_view plane = {
+        t->dst, (int32_t)t->dst_stride, t->dst_w, t->dst_h,
+    };
+    tc_deblock_slice_band(&plane, t->sh->block_y0, t->sh->block_h, fh->qp_base,
+                           tc_qtbl_of_flags(fh->flags), fh->bit_depth, t->scaled ? 4u : 8u,
+                           boundary_only);
+}
+
+/* A horizontal edge touches [unit*y-2, unit*y+2), disjoint from both
+ * neighboring horizontal windows. The second arrival observes the first
+ * stripe's completed vertical pass (including concealment) and owns the
+ * edge. No worker waits for a neighbor, even with one worker or inline jobs. */
+static void dec_slice_filter_arrive(dec_slice_task* lower)
+{
+    if (atomic_exchange_explicit(&lower->top_arrived, 1u, memory_order_acq_rel) != 0u) {
+        dec_slice_filter(lower, 1);
+    }
+}
+
+/* Larger payloads generally have more entropy symbols to decode. Reorder
+ * dispatch only. Finalization and slice status still use packet order. */
+static int dec_slice_job_largest_first(const void* a, const void* b)
+{
+    const dec_slice_task* left = (const dec_slice_task*)((const tc_job*)a)->ctx;
+    const dec_slice_task* right = (const dec_slice_task*)((const tc_job*)b)->ctx;
+    const uint32_t lbytes = left->sh->slice_payload_size;
+    const uint32_t rbytes = right->sh->slice_payload_size;
+    if (lbytes != rbytes) { return lbytes > rbytes ? -1 : 1; }
+    return (left->si > right->si) - (left->si < right->si);
+}
+
+/* Linear GBR image packets share the V7-R2 frame decoder with video. */
+static int dec_linear_gbr_r2(const topos_frame_header* fh)
+{
+    return fh->version_major == 7u && fh->entropy_mode == 7u &&
+           fh->pixel_format == 2u && fh->profile == 5u && fh->color_transfer == 8u &&
+           (fh->bit_depth == 10u || fh->bit_depth == 12u);
+}
+
+static int dec_422_10_r2(const topos_frame_header* fh)
+{
+    return fh->version_major == 7u && fh->entropy_mode == 7u &&
+           fh->pixel_format == 0u && fh->bit_depth == 10u;
+}
 
 static void dec_slice_job(void* vctx)
 {
@@ -8263,9 +8266,11 @@ static void dec_slice_job(void* vctx)
             actx.cur = cur;
             actx.stats = prof ? &t->stats : NULL;
             uint64_t t_ent = prof ? tc_profile_now_ns() : 0u;
-            int32_t drc = tc_alpha_slice_decode_stream(fh, sh, t->payload,
-                                                       sh->slice_payload_size,
-                                                       alpha_pair_sink, &actx, NULL);
+            int32_t drc = sh->k3 == 1u
+                ? tc_compact_alpha_decode(t->payload, sh, fh, prev, cur, t->dst,
+                                          t->dst_stride, t->dst_w, t->dst_h)
+                : tc_alpha_slice_decode_stream(fh, sh, t->payload, sh->slice_payload_size,
+                                               alpha_pair_sink, &actx, NULL);
             if (prof) { t->stats.entropy_ns += tc_profile_now_ns() - t_ent; }
             if (own_rows != 0) {
                 tc_free(prev);
@@ -8278,9 +8283,14 @@ static void dec_slice_job(void* vctx)
     } else {
         int32_t qp_eff = tc_slice_effective_qp(fh->qp_base, sh->qp_delta_biased);
         tc_quant_ctx qctx;
-        tc_quant_ctx_init_bd_tbl(&qctx, is_chroma_plane(fh, cur_plane) ? t->qms->chroma : t->qms->luma,
-                                 (uint32_t)qp_eff, fh->bit_depth,
-                                 tc_qtbl_of_flags(fh->flags));
+        const uint16_t* qm = is_chroma_plane(fh, cur_plane) ? t->qms->chroma : t->qms->luma;
+        if (fh->version_major == 7u && fh->entropy_mode == 7u) {
+            tc_dequant_ctx_init_bd_tbl(&qctx, qm, (uint32_t)qp_eff, fh->bit_depth,
+                                      tc_qtbl_of_flags(fh->flags));
+        } else {
+            tc_quant_ctx_init_bd_tbl(&qctx, qm, (uint32_t)qp_eff, fh->bit_depth,
+                                    tc_qtbl_of_flags(fh->flags));
+        }
         tc_color_store_ctx cctx;
         cctx.dst = t->dst;
         cctx.stride = t->dst_stride;
@@ -8301,6 +8311,25 @@ static void dec_slice_job(void* vctx)
         cctx.f_clamp = tc_color_store_f_clamp(cctx.mid, cctx.max);
         cctx.w0 = tc_transform_weights()[0];
         cctx.dinv = t->dinv; /* M10-1d：帧入口已解析（含 AVX2 表预热） */
+        const int linear_gbr = dec_linear_gbr_r2(fh);
+        cctx.rans_slot = linear_gbr && t->scratch != NULL && t->worker_slot < TC_SLICE_MAX_THREADS
+            ? &t->scratch->dc.rans_tables[t->worker_slot] : NULL;
+        /* Check the whole plane once per slice. Padded planes need the
+         * clipped sink, and the generic/diagnostic path stays independent. */
+        cctx.direct_store = NULL;
+        cctx.reduced_store = NULL;
+        if (!prof && direct_scan_enabled() && t->vis_w == fh->plane_coded_w[cur_plane] &&
+                t->vis_h == fh->plane_coded_h[cur_plane]) {
+            if (!t->scaled && (dec_422_10_r2(fh) || linear_gbr)) {
+                cctx.direct_store = tc_simd_resolve_inverse_store(t->dinv, &qctx, fh->bit_depth);
+            } else if (t->scaled && fh->version_major == 7u && fh->entropy_mode == 7u &&
+                       (fh->bit_depth == 10u || fh->bit_depth == 12u)) {
+                const uint32_t d = t->coefficient_limit == 10u ? 4u : 2u;
+                if (t->dst_w * d == t->vis_w && t->dst_h * d == t->vis_h) {
+                    cctx.reduced_store = tc_simd_resolve_reduced_store(t->dinv, t->coefficient_limit);
+                }
+            }
+        }
         cctx.stats = prof ? &t->stats : NULL;
         cctx.sampled_ns = 0u;
         cctx.sampled_blocks = 0u;
@@ -8491,6 +8520,32 @@ static void dec_slice_job(void* vctx)
     } else {
         t->status_out[t->si] = TC_FRAME_SLICE_OK;
     }
+    if (t->output_lut && !t->fatal_rc) {
+        /* Invert while this worker still owns the stripe. No interpolation
+         * or deblocking is permitted after this in-place operation. */
+        const uint32_t first = (uint32_t)sh->block_y0 * 8u;
+        const uint32_t end = first + (uint32_t)sh->block_h * 8u;
+        unsigned invalid = 0;
+        for (uint32_t y = first; y < end && y < t->vis_h; ++y) {
+            uint16_t* row = t->dst + (size_t)y * t->dst_stride;
+            if (cur_plane == 3u) {
+                for (uint32_t x = 0; x < t->vis_w; ++x) {
+                    invalid |= (unsigned)(row[x] > 0x3c00u && row[x] != 0x8000u);
+                }
+            } else {
+                /* The reconstruction kernel already clips to the coded depth. */
+                for (uint32_t x = 0; x < t->vis_w; ++x) {
+                    row[x] = t->output_lut[row[x] & 4095u];
+                }
+            }
+        }
+        if (invalid) { t->fatal_rc = TC_ERR_MALFORMED; }
+    }
+    if (t->filter_slice != 0u) {
+        dec_slice_filter(t, 0);
+        if (sh->block_y0 != 0u) { dec_slice_filter_arrive(t); }
+        if (t->has_below != 0u) { dec_slice_filter_arrive(t + 1); }
+    }
 }
 
 /* 阶段4：跨帧单批切片队列核心（dec_frame_req 定义见 codec.h）。 */
@@ -8540,6 +8595,13 @@ static int32_t dec_frame_prep(dec_frame_req* r, uint32_t nw)
     /* M10-1b：帧入口一次预热熵表（Rice LUT / VLC book）——首个使用某表
      * 的 slice 不再在 worker 内持 mutex 建表；slice 内 ensure 恒命中
      * acquire 快路。错误码不在预热处拦截（无效 k 由 slice 路径正常报错）。 */
+    const uint8_t entropy = view->fh.entropy_mode;
+    const int use_rans = view->fh.version_major == 7u &&
+                         (entropy == 6u || entropy == 7u || entropy == 8u);
+    /* Only legacy alpha still uses Rice in these streams. */
+    if (use_rans && (view->fh.alpha_mode == 0u || r->skip_alpha != 0u)) {
+        return TC_OK;
+    }
     const int use_vlc = (view->fh.version_major >= 2u
                          && view->fh.entropy_mode == 1u) ||
                         (view->fh.version_major == 4u
@@ -8548,6 +8610,7 @@ static int32_t dec_frame_prep(dec_frame_req* r, uint32_t nw)
                          && view->fh.entropy_mode == 3u);
     for (uint32_t si = 0u; si < view->slice_count; ++si) {
         const topos_slice_header* sh = &view->slices[si];
+        if (use_rans && (!is_alpha_plane(&view->fh, sh->plane) || sh->k3 == 1u)) { continue; }
         if (use_vlc != 0 && sh->plane != 3u) {
             (void)tc_vlc_tables_ensure(TC_VLC_FAMILY_DC, sh->k1);
             (void)tc_vlc_tables_ensure(TC_VLC_FAMILY_LVL, sh->k2);
@@ -8574,6 +8637,7 @@ static int32_t dec_frame_build_jobs(const dec_frame_req* r, uint32_t base,
 {
     const topos_packet_view* view = r->view;
     uint32_t built = 0u;
+    const uint8_t filter_slices = (uint8_t)dec_filter_in_slices(r);
     for (uint32_t si = 0u; si < view->slice_count; ++si) {
         const uint32_t plane = view->slices[si].plane;
         if (r->skip_alpha != 0u && is_alpha_plane(&view->fh, plane)) {
@@ -8600,9 +8664,9 @@ static int32_t dec_frame_build_jobs(const dec_frame_req* r, uint32_t base,
             }
         }
         size_t dstride = r->strides[plane] != 0u ? r->strides[plane] : (size_t)dw;
-        if (dstride < (size_t)dw) {
+        if (dstride < (size_t)dw || !dh || dstride > SIZE_MAX / sizeof(uint16_t) / dh) {
             tc_set_error(TC_ERR_INVALID_ARGUMENT,
-                         "plane %u stride %zu < visible width %u",
+                         "plane %u invalid stride %zu for visible width %u",
                          (unsigned)plane, dstride, (unsigned)dw);
             return TC_ERR_INVALID_ARGUMENT;
         }
@@ -8610,6 +8674,7 @@ static int32_t dec_frame_build_jobs(const dec_frame_req* r, uint32_t base,
         t->sh = &view->slices[si];
         t->payload = view->payloads[si];
         t->qms = r->qms;
+        t->output_lut = r->output_lut;
         t->dst = r->planes[plane];
         t->dst_stride = dstride;
         t->vis_w = source_w;
@@ -8617,6 +8682,14 @@ static int32_t dec_frame_build_jobs(const dec_frame_req* r, uint32_t base,
         t->dst_w = dw;
         t->dst_h = dh;
         t->scaled = r->scaled;
+        t->filter_slice = plane < 3u ? filter_slices : 0u;
+        if (t->filter_slice != 0u) {
+            /* The validated slice map tiles each plane in increasing order.
+             * Only jobs are sorted. Color tasks stay adjacent within the frame. */
+            atomic_init(&t->top_arrived, 0u);
+            t->has_below = (uint8_t)(si + 1u < view->slice_count &&
+                                      view->slices[si + 1u].plane == plane);
+        }
         t->coefficient_limit = r->coefficient_limit;
         t->scratch = r->scratch; /* job 内按 plane 取 alpha/dc 子池 */
         t->worker_slot = 0u; /* job 入口按 worker 槽位取（动态领取） */
@@ -8658,8 +8731,10 @@ static uint32_t dec_scaled_deblock_unit(const dec_frame_req* r)
 
 /* 帧级汇合（串行段）：M0 统计聚合 + 状态扫描 → 该帧 rc + concealed 计数 */
 static int32_t dec_frame_finalize(dec_frame_req* r,
-                                  const dec_slice_task* tasks, uint32_t count)
+                                  const dec_slice_task* tasks, uint32_t count,
+                                  tc_deblock_frame_view* deferred_deblock)
 {
+    if (deferred_deblock != NULL) { deferred_deblock->plane_count = 0u; }
     uint32_t concealed = 0u;
     if (count > 0u && tasks[0].stats_on != 0) { /* M0：worker 局部累计 → 全局聚合（汇合后无竞争） */
         TC_STATS_LOCK();
@@ -8706,12 +8781,21 @@ static int32_t dec_frame_finalize(dec_frame_req* r,
      * 抽样比保持不过滤。此前缩放交付完全不过滤，是预览里 8 周期小色块的来源。
      * alpha 平面（plane 3）不过滤；强度 qp = 帧级 qp_base（产品流全帧
      * 单一 qp，位流验证见锯齿诊断 §2.1）；QPT2 流滤波强度随细化表同源。 */
-    if ((r->view->fh.flags & 0x0004u) != 0u) {
+    if ((r->view->fh.flags & 0x0004u) != 0u && r->no_deblock == 0u &&
+        !dec_filter_in_slices(r)) {
         const uint32_t qtbl = tc_qtbl_of_flags(r->view->fh.flags);
         const uint32_t dqp = (uint32_t)r->view->fh.qp_base;
         const uint32_t unit = r->scaled != 0u ? dec_scaled_deblock_unit(r) : 0u;
+        tc_deblock_frame_view immediate_deblock;
+        tc_deblock_frame_view* frame = deferred_deblock != NULL
+            ? deferred_deblock : &immediate_deblock;
+        frame->plane_count = 0u;
+        frame->qp = dqp;
+        frame->table_sel = qtbl;
+        frame->bit_depth = (uint8_t)r->view->fh.bit_depth;
         if (r->scaled == 0u || unit != 0u) {
-            for (uint32_t p = 0; p < r->view->fh.plane_count && p < 3u; ++p) {
+            for (uint32_t p = 0u; p < r->view->fh.plane_count
+                    && p < TC_DEBLOCK_MAX_COLOR_PLANES; ++p) {
                 /* 目标几何按 slice 任务侧同一规则推导（dec_slice_task 的
                  * dst_w/dh：TRAW 全平面半宽半高；4:2:2 仅 U/V 半宽）。 */
                 uint32_t pw = r->view->fh.plane_visible_w[p];
@@ -8732,9 +8816,9 @@ static int32_t dec_frame_finalize(dec_frame_req* r,
                     ? r->strides[p] : (size_t)pw;
                 if (dstride < (size_t)pw) { continue; }
                 if (r->scaled == 0u) {
-                    tc_deblock_plane(r->planes[p], (int32_t)dstride, pw, ph,
-                                     dqp, qtbl,
-                                     (uint8_t)r->view->fh.bit_depth);
+                    frame->planes[frame->plane_count++] = (tc_deblock_plane_view){
+                        r->planes[p], (int32_t)dstride, pw, ph,
+                    };
                 } else {
                     tc_deblock_plane_scaled(r->planes[p], (int32_t)dstride,
                                             pw, ph, dqp, qtbl,
@@ -8742,13 +8826,17 @@ static int32_t dec_frame_finalize(dec_frame_req* r,
                 }
             }
         }
+        if (deferred_deblock == NULL && frame->plane_count != 0u) {
+            tc_deblock_planes(frame->planes, frame->plane_count, frame->qp,
+                              frame->table_sel, frame->bit_depth, r->nw_override);
+        }
     }
     (void)r;
 
     for (uint32_t si = 0u; si < count; ++si) {
         if (tasks[si].fatal_rc != 0) {
             /* fatal（OOM）：整帧拒绝，concealed 计数无意义 */
-            tc_set_error(tasks[si].fatal_rc, "slice %u decode oom", (unsigned)si);
+            tc_set_error(tasks[si].fatal_rc, "slice %u decode failed", (unsigned)si);
             return tasks[si].fatal_rc;
         }
         if (tasks[si].status_out[tasks[si].si] == TC_FRAME_SLICE_CONCEALED) {
@@ -8763,6 +8851,133 @@ static int32_t dec_frame_finalize(dec_frame_req* r,
         return TC_WARN_CONCEALED;
     }
     return TC_OK;
+}
+
+/* A FLOAT preview job owns one complete stripe. Without coverage, stripes
+ * can run independently per channel. With coverage, run A first and reuse
+ * one color buffer for G/B/R. Never expose a temporary plane to the caller. */
+typedef struct linear_band_job {
+    const tc_linear_preview* filter;
+    const dec_frame_req* request;
+    dec_slice_task* first;
+    size_t words;
+    uint32_t bands;
+} linear_band_job;
+
+static void decode_linear_band(void* opaque)
+{
+    const linear_band_job* job = opaque;
+    const dec_frame_req* r = job->request;
+    const tc_linear_preview* filter = job->filter;
+    const uint32_t start = job->first->sh->block_y0 * 8u;
+    const uint32_t width = job->first->vis_w;
+    const uint32_t padded = job->first->sh->block_h * 8u;
+    const uint32_t left = job->first->vis_h - start;
+    const uint32_t rows = left < padded ? left : padded;
+    uint16_t* color = r->scratch->band_words + job->words * tc_pool_worker_slot();
+    uint16_t* alpha = job->bands ? color + (size_t)width * rows : NULL;
+    for (unsigned i = 0; i < (alpha ? 4u : 1u); ++i) {
+        dec_slice_task* t = job->first + (i ? i - 1u : 3u) * job->bands;
+        const unsigned p = t->sh->plane;
+        /* Predictors restart at each slice. Rebase only its destination
+         * geometry. Retain the payload, CRC and global slice status index. */
+        topos_slice_header sh = *t->sh;
+        topos_frame_header fh = *t->fh;
+        sh.block_y0 = 0u;
+        fh.plane_visible_h[p] = (uint16_t)rows;
+        fh.plane_coded_h[p] = (uint16_t)padded;
+        t->sh = &sh;
+        t->fh = &fh;
+        t->vis_h = t->dst_h = rows;
+        t->dst = p == 3u ? alpha : color;
+        if (p != 3u) { t->output_lut = NULL; } /* The reducer maps codes to float directly. */
+        dec_slice_job(t);
+        t->sh = &r->view->slices[t->si];
+        t->fh = &r->view->fh;
+        if (t->fatal_rc) { return; }
+        const size_t pitch = r->strides[p] ? r->strides[p] : width / filter->factor;
+        uint16_t* dst = r->planes[p] + (start / filter->factor) * pitch;
+        filter->reduce(filter, p == 3u ? NULL : color, alpha, width, rows, dst, pitch);
+    }
+}
+
+int32_t tc_decode_linear_bands(dec_frame_req* r, const tc_linear_preview* filter)
+{
+    const topos_packet_view* view = r->view;
+    const uint32_t n = view->slice_count;
+    const uint32_t planes = view->fh.plane_count;
+    const uint32_t w = view->fh.visible_width, h = view->fh.visible_height;
+    const unsigned d = filter->factor;
+    if (s_dev_qcap_on || !n || (planes != 3u && planes != 4u) ||
+        (d != 2u && d != 4u && d != 8u) || w % d || h % d ||
+        (planes == 4u && n % 4u)) {
+        return TC_ERR_UNSUPPORTED_PROFILE;
+    }
+    for (unsigned p = 0; p < planes; ++p) {
+        const size_t pitch = r->strides[p] ? r->strides[p] : w / d;
+        if (pitch < w / d || pitch > SIZE_MAX / sizeof(uint16_t) / (h / d)) {
+            tc_set_error(TC_ERR_INVALID_ARGUMENT, "FLOAT preview: invalid output stride");
+            return TC_ERR_INVALID_ARGUMENT;
+        }
+    }
+    const uint32_t bands = planes == 4u ? n / 4u : 0u;
+    const uint32_t count = bands ? bands : n;
+    uint32_t max_rows = 0u;
+    for (uint32_t i = 0; i < n; ++i) {
+        const topos_slice_header* sh = &view->slices[i];
+        /* The slice map covers coded rows. A padding-only slice has no
+         * destination, even with a non-tight stride. Fall back before any
+         * stores so the full decoder still checks every slice and its CRC. */
+        if ((uint32_t)sh->block_y0 * 8u >= h) {
+            return TC_ERR_UNSUPPORTED_PROFILE;
+        }
+        if (bands && (sh->plane != i / bands ||
+            sh->block_h != view->slices[i % bands].block_h ||
+            sh->block_y0 != view->slices[i % bands].block_y0)) {
+            return TC_ERR_UNSUPPORTED_PROFILE;
+        }
+        if (sh->block_h * 8u > max_rows) { max_rows = sh->block_h * 8u; }
+    }
+    /* Keep at most 32 MiB of reusable stripe storage per decoder, including
+     * unusual user-selected slice heights. Oversized stripes use fallback. */
+    const size_t words = (size_t)max_rows * w * (bands ? 2u : 1u);
+    const size_t budget = (32u << 20) / sizeof(uint16_t);
+    if (!words || words > budget) { return TC_ERR_UNSUPPORTED_PROFILE; }
+    uint32_t nw = r->nw_override ? r->nw_override : (uint32_t)tc_dev_thread_count();
+    if (nw > TC_SLICE_MAX_THREADS) { nw = TC_SLICE_MAX_THREADS; }
+    if (nw > count) { nw = count; }
+    if (nw > budget / words) { nw = (uint32_t)(budget / words); }
+    if (!nw) { nw = 1u; }
+    if (r->scratch->band_capacity < words * nw) {
+        uint16_t* buffer = tc_alloc(words * nw * sizeof(uint16_t));
+        if (!buffer) {
+            tc_set_error(TC_ERR_OUT_OF_MEMORY, "FLOAT preview stripe allocation");
+            return TC_ERR_OUT_OF_MEMORY;
+        }
+        tc_free(r->scratch->band_words);
+        r->scratch->band_words = buffer;
+        r->scratch->band_capacity = words * nw;
+    }
+    int32_t rc = dec_frame_prep(r, nw);
+    if (rc != TC_OK) { return rc; }
+    dec_slice_task tasks[TC_MAX_SLICES];
+    tc_job jobs[TC_MAX_SLICES];
+    linear_band_job bands_ctx[TC_MAX_SLICES];
+    dec_frame_req full = *r;
+    memset(full.strides, 0, sizeof(full.strides));
+    uint32_t built = 0u;
+    rc = dec_frame_build_jobs(&full, 0u, tasks, jobs, tc_simd_resolve_dequant_inverse(0u),
+                              tc_profile_enabled(), &built);
+    if (rc != TC_OK) { return rc; }
+    if (built != n) { return TC_ERR_MALFORMED; }
+    for (uint32_t i = 0; i < count; ++i) {
+        bands_ctx[i] = (linear_band_job){filter, r, &tasks[i], words, bands};
+        jobs[i] = (tc_job){decode_linear_band, &bands_ctx[i]};
+    }
+    (void)tc_parallel_for(jobs, count, nw);
+    r->info->visible_width = r->info->coded_width = (uint16_t)(w / d);
+    r->info->visible_height = r->info->coded_height = (uint16_t)(h / d);
+    return dec_frame_finalize(r, tasks, built, NULL);
 }
 
 /* 阶段4：跨帧单批切片队列核心实现——nframes 个请求的全部切片任务进同
@@ -8849,23 +9064,55 @@ static int32_t dec_frames_core_impl(dec_frame_req* reqs, uint32_t nframes)
         built += frame_built;
     }
 
+    if (nframes == 1u && nw > 1u && built >= 2u * nw
+            && reqs[0].scaled == 0u
+            && (reqs[0].coefficient_limit == 0u || reqs[0].coefficient_limit >= 63u)) {
+        const topos_frame_header* fh = &reqs[0].view->fh;
+        if (fh->plane_count == 3u &&
+                (dec_422_10_r2(fh) || (dec_linear_gbr_r2(fh) && fh->bit_depth == 12u))
+                && fh->visible_width >= 3840u && fh->visible_height >= 2160u) {
+            qsort(jobs, built, sizeof(*jobs), dec_slice_job_largest_first);
+        }
+    }
     if (built > 0u) { (void)tc_parallel_for(jobs, built, nw); }
 
+    /* Full-size frames have disjoint output planes. Defer their filtering so
+     * a pair can share one dispatch while keeping the same per-plane bands. */
+    tc_deblock_frame_view deblock_frames[TC_DEBLOCK_BATCH_SIZE];
+    uint32_t deblock_count = 0u;
+    uint32_t deblock_workers = 0u;
     int32_t first = TC_OK;
     for (uint32_t i = 0u; i < nframes; ++i) {
-        if (reqs[i].rc == TC_OK) {
+        dec_frame_req* r = &reqs[i];
+        if (r->rc == TC_OK) {
+            if (deblock_count != 0u
+                    && (r->scaled != 0u || r->nw_override != deblock_workers)) {
+                tc_deblock_frames(deblock_frames, deblock_count, deblock_workers);
+                deblock_count = 0u;
+            }
+            tc_deblock_frame_view* deferred_deblock = nframes > 1u && r->scaled == 0u
+                ? &deblock_frames[deblock_count] : NULL;
             uint32_t frame_task_count = 0u;
-            for (uint32_t si = 0u; si < reqs[i].view->slice_count; ++si) {
-                if (reqs[i].skip_alpha == 0u
-                        || !is_alpha_plane(&reqs[i].view->fh,
-                                           reqs[i].view->slices[si].plane)) {
+            for (uint32_t si = 0u; si < r->view->slice_count; ++si) {
+                if (r->skip_alpha == 0u
+                        || !is_alpha_plane(&r->view->fh, r->view->slices[si].plane)) {
                     ++frame_task_count;
                 }
             }
-            reqs[i].rc = dec_frame_finalize(
-                &reqs[i], &tasks[reqs[i].task_base], frame_task_count);
+            r->rc = dec_frame_finalize(r, &tasks[r->task_base], frame_task_count,
+                                       deferred_deblock);
+            if (deferred_deblock != NULL && deferred_deblock->plane_count != 0u) {
+                deblock_workers = r->nw_override;
+                if (++deblock_count == TC_DEBLOCK_BATCH_SIZE) {
+                    tc_deblock_frames(deblock_frames, deblock_count, deblock_workers);
+                    deblock_count = 0u;
+                }
+            }
         }
-        if (first == TC_OK) { first = reqs[i].rc; }
+        if (first == TC_OK) { first = r->rc; }
+    }
+    if (deblock_count != 0u) {
+        tc_deblock_frames(deblock_frames, deblock_count, deblock_workers);
     }
 
     if (heap) {
@@ -8909,9 +9156,11 @@ int32_t tc_decode_slices_ex(const topos_packet_view* view,
                                 dec_scratch* scratch,
                                 topos_frame_output* out_info,
                                 uint32_t nw_override,
-                                uint8_t skip_alpha)
+                                uint8_t skip_alpha,
+                                uint8_t no_deblock)
 {
     dec_frame_req r;
+    r.output_lut = NULL;
     r.view = (topos_packet_view*)view; /* core 只读 view */
     for (uint32_t p = 0u; p < TC_FRAME_MAX_PLANES; ++p) {
         r.planes[p] = planes_out != NULL ? planes_out[p] : NULL;
@@ -8926,6 +9175,7 @@ int32_t tc_decode_slices_ex(const topos_packet_view* view,
     r.scaled = 0u;
     r.coefficient_limit = 63u;
     r.skip_alpha = skip_alpha;
+    r.no_deblock = no_deblock;
     r.qms = NULL;
     r.rc = TC_OK;
     return tc_decode_frames(&r, 1u);
@@ -8939,7 +9189,7 @@ int32_t tc_decode_slices(const topos_packet_view* view,
                          uint32_t nw_override)
 {
     return tc_decode_slices_ex(view, planes_out, strides, scratch, out_info,
-                               nw_override, 0u);
+                               nw_override, 0u, 0u);
 }
 
 int32_t tc_decode_slices_scaled_limit_ex(const topos_packet_view* view,
@@ -8950,7 +9200,8 @@ int32_t tc_decode_slices_scaled_limit_ex(const topos_packet_view* view,
                                 uint32_t nw_override,
                                 uint32_t target_width, uint32_t target_height,
                                 uint8_t coefficient_limit,
-                                uint8_t skip_alpha)
+                                uint8_t skip_alpha,
+                                uint8_t no_deblock)
 {
     if (view == NULL || out_info == NULL || target_width == 0u || target_height == 0u ||
         target_width > view->fh.visible_width || target_height > view->fh.visible_height) {
@@ -8972,6 +9223,7 @@ int32_t tc_decode_slices_scaled_limit_ex(const topos_packet_view* view,
     r.scaled = 1u;
     r.coefficient_limit = coefficient_limit;
     r.skip_alpha = skip_alpha;
+    r.no_deblock = no_deblock;
     r.rc = TC_OK;
     return tc_decode_frames(&r, 1u);
 }
@@ -8987,7 +9239,7 @@ int32_t tc_decode_slices_scaled_limit(const topos_packet_view* view,
 {
     return tc_decode_slices_scaled_limit_ex(
         view, planes_out, strides, scratch, out_info, nw_override,
-        target_width, target_height, coefficient_limit, 0u);
+        target_width, target_height, coefficient_limit, 0u, 0u);
 }
 
 int32_t tc_decode_slices_scaled(const topos_packet_view* view,
@@ -9221,7 +9473,8 @@ int32_t tc_decode_request_validate(const topos_decode_request* request)
         request->quality > TC_DECODE_QUALITY_HIGH ||
         (request->memory_type != TC_DECODE_MEMORY_CPU &&
          request->memory_type != TC_DECODE_MEMORY_HOST_VISIBLE_GPU) ||
-        (request->flags & ~TC_DECODE_FLAG_DROP_ALPHA) != 0u) {
+        (request->flags & ~(TC_DECODE_FLAG_DROP_ALPHA
+                            | TC_DECODE_FLAG_NO_DEBLOCK)) != 0u) {
         tc_set_error(TC_ERR_INVALID_ARGUMENT, "decode request enum/flags invalid");
         return TC_ERR_INVALID_ARGUMENT;
     }
@@ -9292,6 +9545,8 @@ int32_t tc_decode_request_resolve(const topos_frame_header* fh,
     plan->coefficient_limit = 63u;
     plan->drop_alpha = (request->flags & TC_DECODE_FLAG_DROP_ALPHA) != 0u
         && fh->alpha_mode != 0u;
+    /* NO_DEBLOCK：无需按流预判——位流不带特性位时滤波本就是空操作 */
+    plan->no_deblock = (request->flags & TC_DECODE_FLAG_NO_DEBLOCK) != 0u;
 
     const uint32_t source_width = fh->visible_width;
     const uint32_t source_height = fh->visible_height;
@@ -9410,8 +9665,8 @@ int32_t tc_frame_decode_request(const uint8_t* data, size_t size,
             (request->mode == TC_DECODE_MODE_REDUCED && v7b_plan.scaled == 0u) ||
             (request->mode == TC_DECODE_MODE_AUTO_2K && v7b_plan.scaled == 0u)) {
             tc_v7b_decode_stats v7b_stats;
-            int32_t v7b_rc = tc_v7b_frame_decode(
-                data, size, TC_CODEC_AUTO_2K_MAX_DIM, TC_V7B_DECODE_FULL,
+            int32_t v7b_rc = tc_v7b_frame_decode_ex(
+                data, size, TC_CODEC_AUTO_2K_MAX_DIM, TC_V7B_DECODE_FULL, request->flags,
                 planes_out, strides, out_info, &v7b_stats);
             if (v7b_rc == TC_OK) {
                 tc_dev_decode_stats_add_v7b(v7b_stats.bytes_read,
@@ -9535,12 +9790,12 @@ int32_t tc_frame_decode_request(const uint8_t* data, size_t size,
     }
     if (!plan.scaled) {
         return tc_decode_slices_ex(&view, planes_out, strides, NULL, out_info,
-                                   0u, plan.drop_alpha);
+                                   0u, plan.drop_alpha, plan.no_deblock);
     }
     return tc_decode_slices_scaled_limit_ex(
         &view, planes_out, strides, NULL, out_info, 0u,
         plan.target_width, plan.target_height, plan.coefficient_limit,
-        plan.drop_alpha);
+        plan.drop_alpha, plan.no_deblock);
 }
 
 int32_t tc_frame_decode_reduced(const uint8_t* data, size_t size,

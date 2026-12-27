@@ -91,7 +91,7 @@ int32_t tc_slice_map_validate(const topos_frame_header* fh,
                 return TC_ERR_MALFORMED;
             }
             /* V7-R/R2/R3（ADR-C034/C036/C048）：颜色 slice 模型/计数表在
-             * payload 前缀，k1/k2/k3 无语义——恒 0 入流（alpha 恒 Rice，
+             * payload 前缀，k1/k2/k3 无语义——恒 0 入流（Alpha 单独校验，
              * 下方独立规则；pf=3 无 alpha，4 平面全部适用本规则） */
             if (fh->version_major == 7u &&
                 (fh->entropy_mode == 6u || fh->entropy_mode == 7u ||
@@ -126,8 +126,14 @@ int32_t tc_slice_map_validate(const topos_frame_header* fh,
                              (unsigned)idx, qp, (unsigned)TC_QP_MAX);
                 return TC_ERR_MALFORMED;
             }
-            if (fh->alpha_mode != 0u && plane == 3u && sh->k3 != 0u) {
-                tc_set_error(TC_ERR_MALFORMED, "alpha slice %u k3 != 0", (unsigned)idx);
+            if (fh->alpha_mode != 0u && plane == 3u && sh->k3 != 0u &&
+                !(fh->version_major == 7u && fh->entropy_mode == 7u &&
+                  fh->alpha_mode == 1u && fh->alpha_bit_depth == 16u &&
+                  fh->profile == 5u && fh->pixel_format == 2u &&
+                  (fh->bit_depth == 10u || fh->bit_depth == 12u) &&
+                  fh->color_transfer == 8u && fh->color_range == 1u &&
+                  sh->k3 == 1u && sh->k1 == 0u && sh->k2 == 0u && sh->qp_delta_biased == 64u)) {
+                tc_set_error(TC_ERR_MALFORMED, "alpha slice %u invalid coding", (unsigned)idx);
                 return TC_ERR_MALFORMED;
             }
             covered += sh->block_h;

@@ -86,6 +86,7 @@ add_library(topos_codec SHARED
   src/entropy/range.c
   src/entropy/block_coding.c
   src/codec/codec.c
+  src/codec/compact_alpha.c
   src/codec/ctx_ceiling.c
   src/codec/base_encoder.c
   src/codec/base_residual.c
@@ -101,6 +102,7 @@ add_library(topos_codec SHARED
   src/image/image_reader.c
   src/image/image_writer.c
   src/image/half_map.c
+  src/image/float_map.c
   src/simd/dispatch.c)
 
 # SIMD TU 均编入：按编译切片的架构宏各自取舍（universal 构建各出一半；
@@ -108,6 +110,7 @@ add_library(topos_codec SHARED
 target_sources(topos_codec PRIVATE
   src/simd/transform_avx2.c
   src/simd/color_convert_avx2.c
+  src/simd/deblock_avx2.c
   src/simd/planar_convert_avx2.c
   src/simd/transform_neon.c)
 
@@ -125,6 +128,8 @@ if(MSVC)
   set_source_files_properties(src/simd/color_convert_avx2.c PROPERTIES
     COMPILE_OPTIONS "/arch:AVX2")
   set_source_files_properties(src/simd/planar_convert_avx2.c PROPERTIES
+    COMPILE_OPTIONS "/arch:AVX2")
+  set_source_files_properties(src/simd/deblock_avx2.c PROPERTIES
     COMPILE_OPTIONS "/arch:AVX2")
 endif()
 
@@ -188,7 +193,11 @@ else()
     # .dll，ctypes 加载时会报 WinError 193）。Zig 自带运行时，不需要
     # libgcc 静态链入，因此只对真正的 GCC/MinGW 使用这两个选项。
     get_filename_component(TOPOS_C_COMPILER_NAME "${CMAKE_C_COMPILER}" NAME)
-    if(TOPOS_C_COMPILER_NAME MATCHES "^[Zz][Ii][Gg](\\.exe)?$")
+    # 前缀匹配：除 zig.exe 外，`zig cc` 传递包装器（zig-cc.cmd 等，见
+    # build/win-release-zig9 构建记录）也必须进 Zig 分支——精确名匹配会
+    # 把包装器误判为 GCC/MinGW，落入 -static 分支写出伪 DLL（WinError 193，
+    # win-release-zig4 即此成因）。
+    if(TOPOS_C_COMPILER_NAME MATCHES "^[Zz][Ii][Gg][.-]?")
       message(STATUS "topos_codec: Zig C compiler detected; keep shared DLL link mode")
       # Zig 0.16 基于 clang 21；项目的 GCC 专属
       # -Werror=maybe-uninitialized 在 clang 中只是未知告警，不能让它
@@ -205,6 +214,12 @@ else()
         -static-libgcc -static)
     endif()
   endif()
+endif()
+
+if(APPLE)
+  # System libz dispatches IEEE CRC32 to the CPU's accelerated implementation.
+  target_link_libraries(topos_codec PRIVATE z)
+  target_compile_definitions(topos_codec PRIVATE TC_SYSTEM_CRC32=1)
 endif()
 
 if(NOT WIN32)
@@ -257,6 +272,13 @@ endif()
 # ---- toos：Topos Image 静态图 CLI（阶段 4 交付物，随库常驻构建）----
 add_executable(toos src/cli/image_cli.c)
 target_link_libraries(toos PRIVATE topos_codec)
+# CLI and codec ship side by side. A relocated build must not load the
+# original tree's library, even when that directory still exists.
+if(APPLE)
+  set_target_properties(toos PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "@loader_path")
+elseif(UNIX)
+  set_target_properties(toos PROPERTIES BUILD_RPATH_USE_ORIGIN TRUE INSTALL_RPATH "$ORIGIN")
+endif()
 target_include_directories(toos PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(NOT MSVC)
   target_compile_options(toos PRIVATE -Wall -Wextra)
@@ -270,7 +292,7 @@ if(TOPOS_ENABLE_TESTS)
     transform transform16 quant plane base_scale base_encoder base_residual base_decoder base_policy range
     crc32 bitio rice vlc rans rans2_slice ctx_ceiling block_coding frame_header slice_codec packet codec frame_scenario mov mov_audio stage9 oom r6_perf
     robust_io stress o4_pool_once m10 tpool_stats enc_cache_stats color_convert c1_scratch c2_sized_hint retired_read
-    image_container image_reader image_writer half_map v7_scalable pyramid_transform v8_format v9_format v9_codec v7r3_format deblock out_atomicity mode_domain slot_watermark)
+    image_container image_reader image_writer half_map float_map v7_scalable pyramid_transform v8_format v9_format v9_codec v7r3_format deblock out_atomicity mode_domain slot_watermark)
 
   # 测试支撑库：确定性 packet 合成器 + 图像合成器 + IO 故障注入 + TPIM 文件合成器
   #            （单测/fuzz corpus/golden 共用）
@@ -350,6 +372,23 @@ if(TOPOS_ENABLE_TESTS)
     endif()
     add_test(NAME unit_${t} COMMAND test_${t})
   endforeach()
+
+  # Build a second, scalar-only mapping in the test executable. Exercise
+  # the fallback on CPUs that would always dispatch to F16C in production.
+  add_library(test_float_scalar OBJECT src/image/float_map.c)
+  target_include_directories(test_float_scalar PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(test_float_scalar PRIVATE
+    TCI_DISABLE_RGB_F16C=1
+    tci_float_inverse_lut=test_scalar_inverse_lut
+    tc_image_half_to_float_codes=test_scalar_half_to_codes
+    tc_image_float_codes_to_half=test_scalar_codes_to_half
+    tc_image_rgba_to_float_codes=test_scalar_rgba_to_codes
+    tc_image_float_planes_to_half=test_scalar_planes_to_half
+    tc_image_float_planes_to_half_ex=test_scalar_planes_to_half_ex
+    tc_image_half_to_sdr_bgr=test_scalar_half_to_sdr_bgr
+    tc_image_packed_to_float_codes=test_scalar_packed_to_codes)
+  target_sources(test_float_map PRIVATE $<TARGET_OBJECTS:test_float_scalar>)
 
   target_compile_definitions(test_retired_read PRIVATE
     TOPOS_CORPUS_RETIRED_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus_retired")
@@ -516,6 +555,9 @@ if(TOPOS_ENABLE_TESTS)
   add_test(NAME cli_image_decode
     COMMAND toos decode ${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/golden_image_v1_gbr10.bin
             -o ${CMAKE_CURRENT_BINARY_DIR}/cli_decode.raw)
+  add_test(NAME cli_image_float
+    COMMAND ${CMAKE_COMMAND} -DTOOS=$<TARGET_FILE:toos>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/image_float_cli.cmake)
   add_test(NAME cli_image_bench
     COMMAND toos benchmark ${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/golden_image_v1_gbr10.bin
             --iters 3)

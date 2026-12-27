@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -34,13 +34,17 @@ class SliceThreadsPolicy:
         self._lock = threading.Lock()
         self._registry: Dict[str, int] = {}   # key → 偏好线程数
         self._roles: Dict[str, str] = {}      # key → 角色（P1-05 QoS 归因）
-        self._order: list = []                # 登记顺序（最近在后）
+        self._order: list[str] = []           # 登记顺序（最近在后）
         self._baseline: Optional[int] = None  # 首个登记者之前的进程值
         self._applied: Optional[int] = None   # 当前已下发 native 的值
-        self._setter = None                   # 注入（测试/无 native 时）
-        self._getter = None
+        self._setter: Optional[Callable[[int], None]] = None    # 注入（测试/无 native 时）
+        self._getter: Optional[Callable[[], int]] = None
 
-    def bind(self, setter=None, getter=None) -> None:
+    def bind(
+        self,
+        setter: Optional[Callable[[int], None]] = None,
+        getter: Optional[Callable[[], int]] = None,
+    ) -> None:
         """绑定 native set/get（默认惰性接 topos_binding）。"""
         self._setter = setter
         self._getter = getter
@@ -50,23 +54,50 @@ class SliceThreadsPolicy:
             self._setter(n)
             self._applied = n
             return
+        # AUD-32108：收窄 except 面并保留可见性——native 下发失败不再被
+        # 零日志吞掉（域内错误告警 + exc_info；登记仍保持一致，由
+        # describe() 暴露 applied=None 的"未下发"状态）。
         try:
-            from .topos_binding import ToposCodec
-
+            from .topos_binding import ToposCodec, ToposCodecError
+        except ImportError as exc:
+            logger.warning(
+                "slice 线程数 native 下发失败：topos_binding 不可用"
+                "（want=%d 未生效，登记保持一致）: %s",
+                n, exc, exc_info=True,
+            )
+            self._applied = None
+            return
+        try:
             codec = ToposCodec()
             got = codec.set_slice_threads(n)
             self._applied = int(got)
-        except Exception:  # noqa: BLE001 — native 不可用时登记仍一致
+        except (OSError, ToposCodecError) as exc:
+            logger.warning(
+                "slice 线程数 native 下发失败（want=%d 未生效，登记保持一致）: %s",
+                n, exc, exc_info=True,
+            )
             self._applied = None
 
     def _native_get(self) -> int:
         if self._getter is not None:
             return int(self._getter())
         try:
-            from .topos_binding import ToposCodec
-
+            from .topos_binding import ToposCodec, ToposCodecError
+        except ImportError as exc:
+            logger.warning(
+                "slice 线程数 native 读取失败：topos_binding 不可用"
+                "（baseline 置空）: %s", exc, exc_info=True,
+            )
+            return 0
+        try:
             return int(ToposCodec().slice_threads())
-        except Exception:  # noqa: BLE001
+        except (OSError, ToposCodecError) as exc:
+            # AUD-32108：读取失败原返回 0 且零日志——baseline 会被置空，
+            # 表清空后无法恢复原始值；现至少留下可归因的告警。
+            logger.warning(
+                "slice 线程数 native 读取失败（baseline 置空）: %s",
+                exc, exc_info=True,
+            )
             return 0
 
     def register(self, key: str, n: int, role: str = "encode") -> None:

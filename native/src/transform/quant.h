@@ -57,13 +57,12 @@ typedef struct tc_quant_ctx {
     uint32_t Q[64];
     uint32_t half[64];
     uint32_t dz[64];
-    /* 批 4（bd≥13）：量化/反量化的系数域钳位与精确除法标志——
-     * fastdiv magic 域 N_MAX=2^25 只覆盖 12-bit 的 |F|+Q/2；bd16 的
-     * n ≈ 2^28.5 越域 → exact_div=1 时标量环走真除法（SIMD 分发同步
-     * 门禁，见 codec.c 调用方）。f_clamp 同 color_store（|F|max ∝ max|x'|）。 */
+    /* bd≥13 expands the coefficient clamp and uses full-u32 scalar fastdiv.
+     * The narrow zigzag and NEON kernels still use their existing domain. */
     int64_t f_clamp;
-    uint8_t exact_div;
-    uint8_t reserved_q[7];
+    uint8_t wide_div;
+    uint8_t avx2_fast_div;
+    uint8_t reserved_q[6];
     tc_fastdiv fd[64];
     /* M10-6.3B：zigzag 序孪生表（gather 型 SIMD 量化内核用）——半加/死区按
      * 扫描位置重排；快速除法拆成恒 magic 形式的 (m1<<26)|m0 两个 u32 乘数
@@ -76,11 +75,15 @@ typedef struct tc_quant_ctx {
     /* P-速⑥：自然序孪生（免 gather 量化内核用）——与 fd 同索引，magic 同拆 */
     uint32_t fd_nat_m1[64];
     uint32_t fd_nat_m0[64];
+#if defined(__x86_64__) || defined(_M_X64)
+    uint32_t avx2_bias[64]; /* half - deadzone, always nonnegative */
+    uint32_t avx2_multiplier[64];
+    uint32_t avx2_shift[64];
+#endif
 } tc_quant_ctx;
 
 void tc_quant_ctx_init(tc_quant_ctx* ctx, const uint16_t qm[64], uint32_t qp);
-/* 批 4：位深感知初始化（bd ≤ 12 与 init 逐位一致；bd ≥ 13 → exact_div +
- * 位深外推 f_clamp；SIMD 分发由调用方按 exact_div 门禁到标量环） */
+/* bd ≤ 12 matches init. bd ≥ 13 selects wide quantization and coefficient clamp. */
 void tc_quant_ctx_init_bd(tc_quant_ctx* ctx, const uint16_t qm[64], uint32_t qp,
                           uint8_t bit_depth);
 
@@ -96,6 +99,16 @@ uint32_t tc_quant_step_tbl(uint32_t table_sel, uint16_t qm, uint32_t qp);
 void tc_quant_ctx_init_bd_tbl(tc_quant_ctx* ctx, const uint16_t qm[64],
                               uint32_t qp, uint8_t bit_depth,
                               uint32_t table_sel);
+
+/* Encoder-only AC decision. The Q table and reconstructed levels are unchanged. */
+void tc_quant_ctx_init_bd_tbl_dz(tc_quant_ctx* ctx, const uint16_t qm[64],
+                                 uint32_t qp, uint8_t bit_depth, uint32_t table_sel,
+                                 bool ac_deadzone_eighth);
+
+/* Decode only: prepares Q and f_clamp. Quantization also needs the encoder
+ * lookup fields populated by tc_quant_ctx_init_bd_tbl. */
+void tc_dequant_ctx_init_bd_tbl(tc_quant_ctx* ctx, const uint16_t qm[64],
+                               uint32_t qp, uint8_t bit_depth, uint32_t table_sel);
 
 /* 位流 flags bit3（V7-R5 细化表）→ 量化表选择（编解码共用）；
  * 非 V7-R5 流 flags 校验拒绝该位 → 恒经典表。 */

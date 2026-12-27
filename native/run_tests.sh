@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # 一键构建/测试（ADR 四配置 + libFuzzer 短跑 + 阶段 5 CLI/oracle 冒烟 + Python 绑定/阶段 6 接入）
-# 用法：bash native/topos_codec/run_tests.sh [--skip-python]
+# 用法：bash native/run_tests.sh [--skip-python]
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$HERE/../.." && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
 CC="${CC:-clang}"
 # Python 解释器：CI 用 TOPOS_PYTHON 指定（Windows 无 .venv）；本地默认 python3
 PY_BIN="${TOPOS_PYTHON:-$(command -v python3 || command -v python)}"
@@ -102,10 +102,9 @@ cmp -s "$TMPD/s.mov" "$TMPD/s2.mov" || { echo "encoder 非确定性"; exit 1; }
 echo "CLI 链路: OK"
 
 echo "=== R5 外部 oracle（独立 atom parser + PyAV + ffprobe） ==="
-PYVENV="${TOPOS_PYTHON:-$ROOT/.venv/bin/python}"
-if [ -x "$PYVENV" ] || [ -n "${TOPOS_PYTHON:-}" ]; then
-  "$PYVENV" "$HERE/tests/interop/interop_oracle.py" \
-    --encoder-cli "$HERE/build/debug/topos_encoder_cli" \
+if "$PY_BIN" -c "import av, numpy" 2>/dev/null; then
+  "$PY_BIN" "$HERE/tests/interop/interop_oracle.py" \
+    --lib "$LIB" --encoder-cli "$HERE/build/debug/topos_encoder_cli" \
     || { echo "interop oracle 失败"; exit 1; }
   echo "interop oracle: OK"
 else
@@ -114,7 +113,7 @@ else
   if [ "${TOPOS_ALLOW_NO_VENV:-0}" = "1" ]; then
     echo "interop oracle 显式豁免（TOPOS_ALLOW_NO_VENV=1）"
   else
-    echo "interop oracle 失败：无 .venv（PyAV/独立 parser 为硬 oracle，不可静默降级；显式豁免用 TOPOS_ALLOW_NO_VENV=1）"
+    echo "interop oracle 失败：请安装 av 和 numpy（显式豁免用 TOPOS_ALLOW_NO_VENV=1）"
     exit 1
   fi
 fi
@@ -141,10 +140,8 @@ cmake -S "$HERE" -B "$HERE/build/perf" -DCMAKE_C_COMPILER="$CC" \
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" \
       -DTOPOS_GIT_COMMIT="$GIT_COMMIT" >/dev/null
 cmake --build "$HERE/build/perf" -j --target topos_quality topos_codec >/dev/null
-PY_GATE="$ROOT/.venv/bin/python"
-[ -x "$PY_GATE" ] || PY_GATE="python3"
 "$HERE/build/perf/topos_quality" perf quick \
-  | "$PY_GATE" "$HERE/scripts/perf_gate.py" --json "$HERE/build/perf/perf_gate.json" \
+  | "$PY_BIN" "$HERE/scripts/perf_gate.py" --json "$HERE/build/perf/perf_gate.json" \
   || { echo "perf 数值门禁失败（详见 build/perf/perf_gate.json）"; exit 1; }
 "$HERE/build/perf/topos_quality" depth12 | grep -q "depth12: OK" \
   || { echo "depth12 冒烟失败"; exit 1; }
@@ -159,25 +156,8 @@ else
 fi
 
 if [ "${1:-}" != "--skip-python" ]; then
-  PY="${TOPOS_PYTHON:-$ROOT/.venv/bin/python}"
-  if [ -x "$PY" ] || [ -n "${TOPOS_PYTHON:-}" ]; then
-    echo "=== Python 绑定 + 阶段 6/7/8/10 + R1–R5 + TPIC image 接入冒烟 ==="
-    TOPOS_CODEC_LIB="$HERE/build/debug/topos_codec.dylib" \
-      "$PY" -m pytest "$ROOT/tests/native" \
-        "$ROOT/tests/media/test_topos_source.py" \
-        "$ROOT/tests/media/test_topos_alpha_pipeline.py" \
-        "$ROOT/tests/media/test_topos_export.py" \
-        "$ROOT/tests/media/test_topos_timeline_export.py" \
-        "$ROOT/tests/media/test_topos_image_source.py" \
-        "$ROOT/tests/media/test_topos_image_sequence.py" \
-        "$ROOT/tests/media/test_capability_manifest.py" -q
-    TOPOS_CODEC_LIB="$HERE/build/debug/topos_codec.dylib" \
-      "$PY" "$HERE/examples/topos_roundtrip.py" \
-      || { echo "Python SDK 示例失败"; exit 1; }
-    echo "Python SDK 示例: OK"
-  else
-    echo "Python 绑定冒烟跳过（无 .venv）"
-  fi
+  TOPOS_CODEC_LIB="$LIB" "$PY_BIN" -m pytest "$ROOT/python/tests" -q
+  TOPOS_CODEC_LIB="$LIB" "$PY_BIN" "$HERE/examples/topos_roundtrip.py"
 fi
 
 echo "ALL STAGE-10 CHECKS PASSED"

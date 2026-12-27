@@ -5,10 +5,8 @@
  *  - 所有公开 struct 第一字段 struct_size、第二字段 abi_version；
  *    调用方以全 0 初始化；lib 写入 struct_size = C 侧 sizeof。
  *    绑定层据此做镜像一致性校验（风险 R-18）。
- *  - reserved 字段：lib 不读不写（调用方可任意填充，round-trip 保持）。
- *    唯一例外：topos_frame_config.reserved[0] 承载熵模式（P1-10 过渡期
- *    载体），reserved[1..7] 必须为 0（encode 拒绝非零）。下一 ABI 以
- *    正式 entropy/profile 枚举替代 reserved 承载。
+ *  - reserved 字段默认清零。已定义的模式选择与参数见各结构说明，
+ *    例如 topos_frame_config.reserved[0] 选择编码模式。
  *  - 状态码语义冻结于 spec §9；新增错误码只能追加更负的值并提升 ABI 版本。
  *  - 可重入性：本库全部函数为纯函数或线程局部错误状态，可多线程并发调用；
  *    context 型 API（阶段 4）单个 context 不可重入。
@@ -89,6 +87,11 @@ typedef struct topos_cpu_features {
 #define TC_CODEC_CAP_V7A_BAND_DECODE       (1u << 5) /* 已退役（2026-09-13 归档）：常量保留仅为 ABI 兼容，tc_query_capabilities 不再广播 */
 #define TC_CODEC_CAP_V7B_SCALABLE_BASE     (1u << 6)
 #define TC_CODEC_CAP_DECODE_DROP_ALPHA     (1u << 7) /* request flags: omit alpha */
+#define TC_CODEC_CAP_DECODE_NO_DEBLOCK     (1u << 8) /* request flags: skip output deblock */
+#define TC_CODEC_CAP_ENCODE_AC_DEADZONE      (1u << 9) /* encoder-only AC decision */
+/* reserved[7] for V7-R2 linear GBR profile 5, lossless A16 only. */
+#define TC_ENCODE_COMPACT_ALPHA              1u
+#define TC_ENCODE_AC_DEADZONE_EIGHTH         1u
 
 #define TC_CODEC_MAX_DIM 16384u
 #define TC_CODEC_AUTO_2K_MAX_DIM 2048u
@@ -219,6 +222,9 @@ typedef struct topos_frame_config {
                                    校验返回 TC_ERR_INVALID_ARGUMENT；对应
                                    位流代际仅保留解码，编号永久封存）。
                                    reserved[1]/[2] = V2 AQ/RDO（0/1）；
+                                   reserved[6] in mode 8: 0 = AC Q/4, 1 = AC Q/8
+                                   (opaque profile 3, 10-bit 4:2:2, encode only).
+                                   reserved[7] = TC_ENCODE_COMPACT_ALPHA for V7-R2 linear GBR A16.
                                    reserved[3..7]：按模式承载结构化槽位
                                    （8/9/10/11 见 spec），其余必须为 0。 */
     } topos_frame_config;
@@ -295,6 +301,14 @@ size_t tc_frame_packet_bound(const topos_frame_config* cfg);
  * 超 256 MiB → TC_ERR_LIMIT_EXCEEDED。stats 可 NULL。输出自检通过 §4 全结构校验。 */
 int32_t tc_frame_encode(const topos_frame_config* cfg, const topos_frame_input* input,
                         uint8_t* out, size_t out_cap, topos_frame_stats* stats);
+
+/* Optional ABI 2 extension. Limit this call's slice workers (including the
+ * caller) without modifying the process policy. 0 uses the process policy,
+ * 1..32 are capped at the platform limit. Packet layout is unchanged. */
+int32_t tc_frame_encode_with_workers(const topos_frame_config* cfg,
+                                      const topos_frame_input* input,
+                                      uint8_t* out, size_t out_cap,
+                                      topos_frame_stats* stats, uint32_t workers);
 
 /* Explicit opt-in V7-B scalable encoder.  The base layer keeps its longest
  * edge at base_max_dim (0 selects TC_CODEC_AUTO_2K_MAX_DIM); the enhancement
@@ -479,6 +493,16 @@ typedef struct topos_decode_request {
  * 变为 3、alpha_mode 变为 0，并跳过 Alpha slice 重建；不带 Alpha 或
  * native 不支持该标志的代际保持原有输出语义。 */
 #define TC_DECODE_FLAG_DROP_ALPHA (1u << 0)
+
+/* NO_DEBLOCK：跳过输出去块滤波（位流 flags bit2 承载的输出特性）。
+ * 只对**带该特性位的流**有意义（V7-R2 intra 产品流）：全尺寸与缩放交付
+ * 两条路径都跳过；不带该位的流本就是空操作。用于预览/弱机提速——实测
+ * 滤波占解码时间 1.19–2.02×（低档最大，见
+ * docs/codec/topos_speed_matrix_2k_4k_2026-09-22.md），代价是块界台阶回到
+ * 未滤波水平（低档约 1.4–3.2 LSB @10-bit）。出口/交付路径不应设置。
+ * 能力位见 TC_CODEC_CAP_DECODE_NO_DEBLOCK（旧库对该位非零**干净拒绝**，
+ * 故调用方须先查能力）。 */
+#define TC_DECODE_FLAG_NO_DEBLOCK (1u << 1)
 
 /* 统一无状态解码入口。request == NULL 不合法；仅查询时 planes_out == NULL，
  * out_info 仍返回实际目标几何。AUTO_2K 在当前 V1/V2 码流上选择固定比例
@@ -1100,6 +1124,13 @@ typedef struct topos_planar_444_to_422_params {
 /* 不分配堆内存；输入和输出缓冲不得重叠。 */
 int32_t tc_convert_yuv444_to_422(
     const topos_planar_444_to_422_params* params);
+
+/* Tight, planar 8-bit left-sited 4:2:0 to 10-bit 4:2:2. Width and height
+ * must be positive and even. Each array holds Y, U, V in that order.
+ * The caller owns all buffers and provides disjoint input and output planes. */
+int32_t tc_convert_yuv420p8_to_422p10(
+    uint32_t width, uint32_t height, const uint8_t* const src[3],
+    uint16_t* const dst[3]);
 
 #ifdef __cplusplus
 }

@@ -18,7 +18,7 @@
 > 内部 tier_id 与 profile 字节不变），ADR-C023）。**未闭合项（复验
 > 2026-08-31 口径）**：跨平台发布门禁（R7）、独立复审（R8）。
 
-库本体：`native/topos_codec`（C11，零第三方依赖，仅 libc + pthread/Win32 线程）。
+库本体：`native`（C11，使用系统线程库，macOS 还可使用系统 zlib 加速 CRC32）。
 
 - 位流规范：`docs/bitstream_spec_v1.md`（v1.8 域：v1.1 冻结 +
   12-bit/4:4:4/GBR/bd16/sRGB(13) 枚举扩展 R4.1–R4.3/批 4/H1）；
@@ -26,9 +26,9 @@
 - 容器规范：`docs/container_spec_v1.md`（MOV **v1.9**：v1 冻结 + tpcB（v1.1）
   + ratio_saturated（v1.3）+ mdat 强制（O3）+ **音频轨（v1.1，ADR-C051）**
   + **tpcD tier 域 0..8（v1.9：+RAW=8）**）
-- 可执行示例：`native/topos_codec/examples/encode_decode.c`（约 200 行，
+- 可执行示例：`native/examples/encode_decode.c`（约 200 行，
   合成帧 → encode → mux 到 .mov（文件 IO 回调）→ 重新打开 → decode → 校验）
-- Python 侧等价示例：`native/topos_codec/examples/topos_roundtrip.py`
+- Python 侧等价示例：`native/examples/topos_roundtrip.py`
 
 ### 0.4 容器元数据 tpcD（tier 写入，container_spec v1.9）
 
@@ -202,7 +202,7 @@ tc_movie_alpha_budget(mov, &bud);           /* 无 tpcB → TC_ERR_STATE（旧�
   执行线程不定；结果由调用方按索引汇合，对 slice 大小悬殊的批次消除
   静态条带尾部失衡）：
   - 位流与单线程逐字节一致（1 vs 8 线程 parity 门禁）。
-  - 池上限默认 `min(ncpu, 16)`、硬上限 16；`TOPOS_SLICE_THREADS`（1..16）
+  - 默认 `min(ncpu, 16)`。Windows 硬上限 32，`TOPOS_SLICE_THREADS`（1..32）。其他平台硬上限 16，`TOPOS_SLICE_THREADS`（1..16）
     或 `tc_dev_set_thread_count()` / Python `ToposCodec.set_slice_threads(n)`
     覆盖。并发调用方共享同一组常驻 worker——总执行线程数
     = 池内 worker + 活跃调用方数（结构性回压，不再随调用方数相乘）。
@@ -235,7 +235,7 @@ tc_movie_alpha_budget(mov, &bud);           /* 无 tpcB → TC_ERR_STATE（旧�
 ## 7. 构建
 
 ```bash
-cmake -S native/topos_codec -B build -DCMAKE_BUILD_TYPE=Release -DTOPOS_ENABLE_TESTS=OFF
+cmake -S native -B build -DCMAKE_BUILD_TYPE=Release -DTOPOS_ENABLE_TESTS=OFF
 cmake --build build -j            # → build/topos_codec.{dylib,so,dll}
 cmake --install build --prefix /path/to/topos-sdk
 ```
@@ -253,13 +253,13 @@ target_link_libraries(your_app PRIVATE ToposCodec::topos_codec)
 安装目录包含公共头文件、版本化动态库、CMake package config、LICENSE 和 NOTICE。
 预编译发布包也包含同名 CMake package config；以发布包根目录作为
 `CMAKE_PREFIX_PATH` 即可。发布门禁会运行
-`scripts/sdk_consumer_smoke.py <sdk-dist>`，从包外配置、链接和执行最小 C 程序。
+`native/scripts/sdk_consumer_smoke.py <sdk-dist>`，从包外配置、链接和执行最小 C 程序。
 
-Python 独立包由 `scripts/package_opensource.py` 生成。源码轮需由使用方提供
+Python 独立包由 `native/scripts/package_opensource.py` 生成。源码轮需由使用方提供
 动态库（`TOPOS_CODEC_LIB` 或 `topos_codec/lib/`）；要制作当前平台自包含 wheel：
 
 ```bash
-python3 native/topos_codec/scripts/package_opensource.py \
+python3 native/scripts/package_opensource.py \
   --dest /path/to/topos-codec --include-lib --lib /path/to/topos_codec.dylib
 cd /path/to/topos-codec
 python3 -m pip wheel .

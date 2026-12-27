@@ -35,7 +35,7 @@ int32_t tc_slice_header_decode(const uint8_t* data, size_t size, topos_slice_hea
 
 /* 全帧排列/覆盖验证（spec §4.3，违反 → TC_ERR_MALFORMED 整帧拒绝）：
  * 平面顺序 Y→U→V→[A]、平面内 block_y0 升序、恰好平铺 [0, plane_block_rows)、
- * block_h ≥ 1、qp 有效值 0..63、k1/k2/k3 ∈ 0..14、alpha slice k3==0、plane 合法。
+ * block_h ≥ 1、qp 有效值 0..63、k1/k2/k3 ∈ 0..14、alpha slice k3==0（紧凑 A16 为 1）、plane 合法。
  * fh 须已通过 tc_frame_derive_geometry。 */
 int32_t tc_slice_map_validate(const topos_frame_header* fh,
                               const topos_slice_header* slices, uint16_t slice_count);

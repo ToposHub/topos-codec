@@ -23,3 +23,18 @@ void tc_fastdiv_init(uint32_t d, tc_fastdiv* out)
     out->magic = ((uint64_t)1 << 51) / (uint64_t)d + 1u;
     out->shift = 0u;
 }
+
+void tc_fastdiv_init_wide(uint32_t d, tc_fastdiv* out)
+{
+    out->divisor_fallback = d;
+    out->shift = 0u;
+    if ((d & (d - 1u)) == 0u) {
+        out->magic = 0u;
+        while (d > 1u) {
+            d >>= 1u;
+            out->shift++;
+        }
+    } else {
+        out->magic = (UINT64_C(1) << 32u) / d;
+    }
+}

@@ -33,6 +33,19 @@ typedef struct tc_fastdiv {
 } tc_fastdiv;
 
 void tc_fastdiv_init(uint32_t d, tc_fastdiv* out);
+void tc_fastdiv_init_wide(uint32_t d, tc_fastdiv* out);
+
+/* Scaling n by floor(2^32/d)/2^32 underestimates n/d by less than one
+ * for any uint32 n. The integer estimate q satisfies q*d <= n, so the
+ * remainder needs at most one correction. */
+static inline uint32_t tc_fastdiv_apply_wide(uint32_t n, const tc_fastdiv* fd)
+{
+    if (fd->magic == 0u) {
+        return n >> fd->shift;
+    }
+    const uint32_t q = (uint32_t)(((uint64_t)n * fd->magic) >> 32u);
+    return q + ((n - q * fd->divisor_fallback) >= fd->divisor_fallback);
+}
 
 static inline uint32_t tc_fastdiv_apply(uint32_t n, const tc_fastdiv* fd)
 {

@@ -1,227 +1,235 @@
-# Topos Image（.toos）图片格式白皮书
+# Topos Image 白皮书
 
-**基于 Topos 视频编解码内核的静态图片中间格式 · V1 Preview**
+**.toos 静态图像与线性 HDR 序列**　·　v0.1.0-preview · Apache-2.0
 
-版本 1.0 · 2026-09-05 · Apache License 2.0 开源发布
+[English](Topos_Image_Whitepaper.md) · [视频白皮书](Topos_Codec_白皮书.md) · [项目主页](../README.zh-CN.md)
 
----
+一个 `.toos` 文件只保存一幅画面。外层 **TPIM** 描述样本含义、颜色和元数据，内层 **TPIC** 保存一个完整的帧内编码包。图像和视频共享变换、量化和熵编码实现。渲染农场可以只重算坏帧，合成软件也可以直接读取所需帧。
 
-## 1. 引言
+**读图的关键在于判断样本含义。** 同样是装在 16 位内存里的数，可能代表整数亮度、相机采样、半精度浮点映射，或需要逆压扩的颜色码值。先看 `image_profile` 和 `sample_kind`，再决定如何解码和缩放。
 
-**Topos Image（`.toos`）** 是构建在 Topos Video Codec 内核之上的静态图片中间格式：一个 `.toos` 文件 = **TPIM 文件信封** + **一个完整的 TPIC 帧内码流包**（与视频链路完全相同的单帧编码包）。
+[选格式](#choose) · [线性光](#float) · [全部预设](#tiers) · [文件结构](#format) · [五档实验](#example) · [接入](#api)
 
-设计上的核心约束只有一条，也是它最大的可靠性来源：**文件层（TPIM）禁止任何像素编解码数学**——封装、目录、CRC、图片语义元数据之外的像素编解码 100% 复用 `libtopos_codec` 同一套核心（精确整数变换、量化矩阵、V2 canonical VLC 熵编码）。规范以"禁止第二实现"冻结，杜绝视频/图片两条解码路径的分叉。
+<a id="choose"></a>
 
-定位：面向 VFX 合成、调色、贴图与渲染缓存的高保真图片中间格式——**高画质 + 自包含元数据 + 原子写 + 序列友好**，同时保持比 PNG 更快的解码速度。
+## 1. 根据下一步处理选格式
 
-## 2. 设计目标
-
-| 目标 | 说明 |
-| --- | --- |
-| 与视频同源 | 像素编解码 100% 复用视频内核，同一 golden 门禁覆盖，零实现分叉 |
-| 确定性输出 | 相同输入逐字节相同的编码结果；`tc_image_write` 保证可复现 |
-| 结构可校验 | 64B 前导 + 目录 + 逐 chunk CRC-32，`tpos verify --deep` 流式全检 |
-| 元数据自包含 | ICC 色彩配置、OCIO 配置名、EXIF、XMP、SHA-256 指纹随图携带 |
-| Alpha 一等公民 | straight（A16 无损）与 premultiplied（有界误差声明）两种语义显式区分 |
-| 原子落盘 | 同目录临时文件 → 写满 → 校验 → rename，失败自动清理，绝不留半张图 |
-| 显式边界 | 能力以 manifest + `tc_image_query_capabilities` 机器可读声明，不支持即拒绝，不静默猜测 |
-
-## 3. 文件格式要点
-
-- **扩展名**：`.toos`（唯一）；MIME `image/x-toos`；文件类型以 `TPIM` 魔数为最终依据。内层码流包沿用视频链的 `TPIC` magic。
-- **容器结构**：64 字节 preamble（版本 / 文件大小 / 目录偏移 / CRC-32）→ 32 字节目录项 × n（chunk FourCC / flags / offset / size / crc32）→ chunks；**全 big-endian**，禁止序列化 C 结构体。
-- **chunk 体系**：
-  - critical：`IDSC`（128 字节图片描述，逐偏移冻结）+ `PIXL`（完整 TPIC 码流包，上限 256 MiB）；
-  - optional：`ICCP`（ICC 配置）/ `OCIO`（配置名）/ `EXIF` / `XMP` / `THMB`（可丢弃缩略图）/ `HASH`（SHA-256）；
-  - `TILE` / `MIPM` 等为 v1 预留，按 unknown 处理（未知 critical chunk 拒绝解码——前向安全）。
-- **一致性门**：`IDSC` 与 `PIXL` 之间十项交叉校验（尺寸 / profile / 位深 / alpha / CICP / SAR / 头部 CRC 等），并提供 `tc_image_derive_idsc` 从码流包派生描述块，杜绝手拼不一致。
-- **硬上限**：8192×8192 像素；解析期分配有界（目录 + IDSC ≤ 64 KiB）。
-- **明确不在 v1 范围**：32-bit 浮点、tile/ROI、mipmap、多图、浏览器内嵌解码。（半精度浮点 HALF 样本域已随 spec §15 激活——§4/§5；相机 RAW 见 §4 Image RAW。）
-
-## 4. 色彩模式
-
-| ID | 名称 | 像素格式 | 位深 | 状态与定位 |
-| --- | --- | --- | --- | --- |
-| 0 | Image Preview | YUV 4:2:2 | 10/12 | 体积优先；有色度子采样损失（明确不宣称色彩无损） |
-| 1 | Image HQ | GBR 4:4:4 | 10 | **VFX beauty / 贴图 / 渲染缓存主档**，RGB 直通不经 YUV |
-| 2 | Image XQ | GBR 4:4:4 | 12 | 高精度整数中间片 |
-| 3 | Image RAW（TRAW） | Bayer CFA 4 相位平面（R/Gr/Gb/B 各 W/2×H/2） | 12/16 | 相机 RAW 制作档：12-bit Log（transfer=TRAW_LOG0）制作 / 16-bit Linear 归档；解码器透传相位平面，debayer/ISP 由应用层消费。2026-09-13 由 reserved 值 3（Image Lossless）改派——无损语义由 RAW Linear 模式承载（ADR-I001 D9 相应作废） |
-| 4 | Image HF（浮点） | GBR 4:4:4 | 16（float16） | HALF 样本域（spec §15，2026-09-19）：HDR 线性合成中间件/精确缓存；样本域由 IDSC sample_kind 自描述，经冻结单调映射进入同一整数编码内核 |
-
-GBR 4:4:4 路径（identity matrix）让 RGB 合成素材完全避开 YUV 往返；RAW 路径让相机原生 CFA 数据避开非破坏前的 ISP 烘焙。
-
-## 5. 编码档位体系
-
-全 22 档（`toos encode --tier`；2026-09-21 与 CLI 预设表、`docs/capability_manifest.json` 三方对齐，应用/UI 取名自同一张注册表）。锚点为 1080p 实拍/真实素材的 CLI 实测单帧文件体积：
-
-**整数家族**（YUV 4:2:2 与 GBR 4:4:4）：
-
-| 档位 | 格式 | 量化矩阵 | qp | ≈MB/帧 (1080p) | 保真度与用途 |
-| --- | --- | --- | ---: | ---: | --- |
-| **Topos 422 Low** | YUV 4:2:2 10-bit | 422 Low Compact | 63 | 1.08 | 预览 / 审片 / 代理 |
-| **Topos 422 Medium** | YUV 4:2:2 10-bit | Standard | 61 | 1.29 | 体积低于同素材 PNG 8-bit |
-| **Topos 422 High** | YUV 4:2:2 10-bit | Standard | 58 | 1.71 | PNG 锚点档（同素材 PNG ≈ 2.04 MB） |
-| **Topos 422 Ultra**（默认） | YUV 4:2:2 10-bit | flat | 58 | 2.86 | 视觉无损级 |
-| **Topos 444 High** | GBR 4:4:4 10-bit | Standard | 63 | 1.30 | 全色度合成收缩档（修订六：与 ProRes 4444 同位深口径） |
-| **Topos 444 Ultra** | GBR 4:4:4 10-bit | flat | 58 | 3.40 | 全色度视觉无损级 |
-
-**浮点家族**（GBR 4:4:4 float16，image_profile 4 + transfer linear；v1.8 产品命名 ADR-C057——**不追求无损**，发挥中间片编码优势：较小体积 + 非常好画质 + 编解码实时；锚点 = 2K 真实视频帧三素材均值，spec §15.3）：
-
-| 档位 | 格式 | qp | ≈MB/帧 (1080p) | 保真度与用途 |
-| --- | --- | ---: | ---: | --- |
-| **toos Low 16bit float** | GBR float16 | 82 | 0.38 | 审片代理（PSNR ≈ 36 dB） |
-| **toos Medium 16bit float** | GBR float16 | 72 | 0.99 | 代理（PSNR ≈ 44 dB） |
-| **toos High 16bit float** | GBR float16 | 58 | 4.45 | 高画质（PSNR ≈ 71 dB，2.6–3.2:1） |
-| **toos Ultra 16bit float** | GBR float16 | 44 | 5.75 | 视觉透明（±2 half-ULP；小于 EXR half zip16 同帧 6568 KiB） |
-
-**RAW 家族**（TRAW：pf=3 CFA 4 相位平面 + profile 7 + qm0 冻结；输入为 4 相位平面 R/Gr/Gb/B 依次拼接的 uint16 LE 原始数据。比率档名为 CQ 定位标签——体积随内容浮动，无码控机。12-bit = Log 制作档（transfer=TRAW_LOG0），16-bit = Linear 归档档）：
-
-| 档位 | 格式 | qp | 名义锚¹ (≈MB/帧 1080p) | 定位 |
-| --- | --- | ---: | ---: | --- |
-| **Topos RAW 12-bit 2:1** | CFA 12-bit Log | 45 | 2.07 | 近无损制作 |
-| **Topos RAW 12-bit 4:1**（RAW 默认） | CFA 12-bit Log | 59 | 1.04 | 透明线制作档 |
-| **Topos RAW 12-bit 6:1** | CFA 12-bit Log | 64 | 0.69 | 制作档 |
-| **Topos RAW 12-bit 8:1** | CFA 12-bit Log | 66 | 0.52 | 制作档 |
-| **Topos RAW 12-bit 12:1** | CFA 12-bit Log | 68 | 0.35 | 制作档 |
-| **Topos RAW 12-bit 16:1** | CFA 12-bit Log | 70 | 0.26 | 审片代理 |
-| **Topos RAW 16-bit 2:1** | CFA 16-bit Linear | 51 | 2.07 | 近无损归档（实测 1.5–2.0:1） |
-| **Topos RAW 16-bit 4:1**（RAW 默认） | CFA 16-bit Linear | 72 | 1.04 | 归档默认（实测 3.0–6.2:1） |
-| **Topos RAW 16-bit 6:1** | CFA 16-bit Linear | 76 | 0.69 | 归档（实测 3.8–10.8:1） |
-| **Topos RAW 16-bit 8:1** | CFA 16-bit Linear | 78 | 0.52 | 归档（实测 4.4–14.7:1） |
-| **Topos RAW 16-bit 12:1** | CFA 16-bit Linear | 80 | 0.35 | 归档（实测 5.2–21.1:1） |
-| **Topos RAW 16-bit 16:1** | CFA 16-bit Linear | 82 | 0.26 | 审片代理（实测 6.5–31.9:1） |
-
-> ¹ RAW 锚点按名义比率反推（CFA 单通道 16-bit 容器名义 4.15 MB/1080p 帧 ÷ N），非实测承诺——实测比率随内容浮动（纹理重的航拍 7:1 封顶、干净画面 >30:1）。
-
-### 5.1 命名规则（全产品线统一）
-
-| 规则 | 内容 | 示例 |
+| 下一步要做什么 | 建议起点 | 需要保留的内容 |
 | --- | --- | --- |
-| N-1 家族前缀 | 视频线 `Topos`（大写，MOV 容器）；图片线 `toos`（小写，`.toos` 文件） | `Topos 422 HQ` / `toos High 12bit` |
-| N-4 图片整数档 | `toos <Quality> <bd>bit`，Quality ∈ {Low, Medium, High, Ultra}（422 质量阶梯；444 家族不入阶梯，文件内展示回退 Image HQ 类名） | `toos High 12bit` |
-| N-5 图片浮点档 | `toos <Quality> <bd>bit float`（HALF 域；未来 32-bit 档仅换位深数字，规则不变） | `toos Ultra 16bit float` |
-| N-6 图片 RAW 档（文件内显示名/TMET） | `toos RAW <bd>bit <N>:1`——图片家族小写、位深无连字符；规格文档/白皮书层一律用 N-3 带连字符形式 `Topos RAW <bd>-bit <N>:1` | `toos RAW 12bit 4:1` |
-| N-7 单一注册表 | 全部输出规格选择面（图像序列导出 / Quick Export / CLI `--tier` / probe 显示 / TMET label）由同一份档位注册表派生（主仓库 `src/shared/codec/topos_profiles.py` 的 `TOPOS_IMAGE_TIERS`） | — |
-| N-8 档位名不承载的词汇 | Log/Linear、无损、实验性等定位词只进描述文案与文档，不进档位名 | — |
+| 快速浏览、大批量审片 | `422-low` 或 `422-medium` | 亮度细节优先，接受水平色度减半 |
+| 保存图形、贴图、文字边缘 | `444-high` 或 `444-ultra` | 每个像素独立的 G、B、R 样本，避免 YUV 往返 |
+| 继续调曝光、做线性合成 | `float-standard` 或 `float-hq` | 负值、超过 1.0 的高光，以及可选的半精度 Alpha |
+| 延续已有 HALF 管线 | `float-high` 或 `float-ultra` | 继续使用原有 16 位单调映射，先检查下游兼容性 |
+| 把相机显影留到后期 | `raw12-4` 或 `raw16-4` | Bayer 四个相位和相机元数据，显影由宿主负责 |
 
-产品语义（如实声明）：
+**最容易混淆的一对预设**　`float-high` 属于 HALF，`float-hq` 属于 TOPOS FLOAT。两者都能解码为线性 float16，但采用不同的映射和位深。已有 HALF 读取器需要增加 Profile 5 和高光曲线支持，才能完整读取新 FLOAT 文件。
 
-- 档位定位是**"很好画质 + 相对小体积"，不设真无损档**；数学无损走 `--qp 28`（10-bit）或 `--half --qp 20/32`（浮点域，spec §15）或 PNG/EXR/TIFF 无损容器。
-- qp 域为 0–95（v1.5 扩展）；浮点/RAW 档位锚点落在 44–82。
-- **与视频档的体积差距是结构性的**：图片档单帧自包含（随机访问 + 元数据 + 原子写），无视频档的逐帧码率闭环——这是特性不是缺陷，两者的体积不可直接对表。
-- 代理场景推荐半分辨率工作流：960×540 + 422 Low ≈ 0.4 MB/帧（约为全分辨率 Low 的 30%）。
-- 档位是**显式可查询的能力声明**：无 `--tier` 时整数默认 = 422 Ultra（qm0 qp58）；RAW 无 `--tier` 时默认 = raw12-4（log 制作透明线）。
+### 六种图像 Profile
 
-## 6. Alpha 与元数据
+| 图像 ID | 名称 | sample_kind | 颜色或传感器样本 | TPIC profile |
+| --- | --- | --- | --- | --- |
+| 0 | Image Preview | 0 · UINT | YUV 4:2:2 · 10/12-bit | 3 |
+| 1 | Image HQ | 0 · UINT | GBR · 10-bit | 5 |
+| 2 | Image XQ | 0 · UINT | GBR · 12-bit | 5 / 6 |
+| 3 | Image RAW | 0 · UINT | Bayer CFA · 12/16-bit | 7 |
+| 4 | Image HALF | 1 · HALF | GBR · binary16 | 5 |
+| 5 | TOPOS FLOAT | 2 · FLOAT | GBR · 10/12 位压扩 | 5 |
 
-- **三态显式**：absent / straight（A16 容器，无损直通 0..65535）/ premultiplied（有界，必须声明 `alpha_bit_depth` ∈ {8,10,12} 与实测 `alpha_max_abs_err`）。
-- Alpha 为独立全分辨率平面：不降采样、不进颜色死区；alpha=0 处 RGB 编码值逐字保留。
-- 元数据 chunk 带校验读取（ICC 必须含 `acsp` 签名、OCIO 名 UTF-8 可打印），冲突即硬错误，不静默消化。
+图像 Profile 与 TPIC 帧头 profile 分别编号。例如 HALF 与 FLOAT 的内层都可以是 TPIC profile 5。外层 `IDSC` 才能说明如何解释颜色。整数 GBR 图片支持 10 和 12 位。视频里的整数 GBR16 不能直接当作图片 Profile 4。
 
-## 7. 序列能力
+<a id="float"></a>
 
-面向渲染序列的一等支持（`ToposImageSequence` / MediaSource 协议）：
+## 2. 从线性光到 TOPOS FLOAT
 
-- **帧号语法冻结**：`<前缀><帧号><后缀>`，支持负号与可选补零；补零位宽严格区分（`frame_1` 与 `frame_0001` 属不同序列）。
-- **step 锚点语义**：`(frame - anchor) % step == 0`，锚定绝对帧号，不依赖目录中恰好存在哪些文件。
-- **缺帧策略三选一**：skip（跳到最近后继）/ error（区间空洞报错）/ hold（复用最近前驱，连续空洞超限报错）——缺帧绝不伪造成功。
-- **资源有界**：单后台预取线程 + 世代取消（seek 即失效）+ 解码平面 LRU 字节上限；帧级并行 = 1 × slice 级并行，不过度订阅 CPU。
-
-## 8. 使用方法
-
-### 8.1 构建
-
-图片层随 `libtopos_codec` 一起构建（同一 CMake 工程，无额外依赖）：
-
-```bash
-cmake -S native -B build/release -DCMAKE_BUILD_TYPE=Release
-cmake --build build/release -j          # 产出 libtopos_codec + toos CLI
+```mermaid
+flowchart LR
+    A["线性 GBR"] --> B["10/12 位压扩"]
+    B --> C["有损颜色编码"]
+    D["可选 Alpha"] --> E["无损 binary16"]
+    C --> H["TPIC 包"]
+    E --> H
+    H --> F["TPIM 文件"]
+    G["IDSC 曲线标志"] --> F
 ```
 
-### 8.2 C API（`topos_image.h`，ABI v1，38 项符号门禁）
+1. **确认源信号。** 对带显示传递函数的输入先做一次线性化。已经是场景线性的渲染结果可直接使用。不要把显示用的色调映射烘焙进还要调曝光的中间片。
+2. **映射有限值。** FLOAT 接受负值和大于 1 的高光。binary32 输入先舍入为 binary16，拒绝 NaN、无穷大和转换溢出。各通道独立映射到 10 或 12 位码值，再进入有损编码。低幅值可能合并，极亮区域的相对误差也可能增大。
+3. **按文件选择逆曲线。** `IDSC.flags` 的 bit 1 为 0 时使用原曲线，为 1 时使用高光曲线。重新封装旧载荷时要保留原标志。调整曝光、插值、缩放和合成前，先恢复线性值。
+4. **最后做显示变换。** 解码后的 RGB 仍在文件声明的原色空间。用对应的色彩管理流程转换到目标屏幕。直接把码值除以 1023 或 4095 会得到错误亮度。
 
-```c
-tc_image_probe(file, &info);                       /* 只读头部，零像素分配 */
-tc_image_validate(file, TC_IMG_VALIDATE_DEEP);     /* 结构 + 逐 chunk 流式 CRC */
-tc_image_decode(file, planes);                     /* 调用方提供平面，零拷贝直写 */
-tc_image_query_capabilities(&caps);                /* 能力协商 */
-tc_image_derive_idsc(packet, &idsc);               /* 从码流派生一致描述块 */
-tc_image_write(file, &idsc, planes, &meta_io);     /* 确定性原子写 */
-```
+### 为什么高光曲线要随文件保存
 
-### 8.3 CLI（`toos`）
+下表是[规范第 16 节](../docs/image/topos_image_file_spec_v0.md)中的 **10 位映射锚点**，取值位于 TPIC 量化之前。新曲线把更多码级分给线性值 2 到 16 的常用高光区间，代价是 256 以上的极亮区域更粗。
 
-```bash
-toos probe   image.toos                    # 解析图片描述
-toos verify  image.toos --deep             # 结构 + 全量 CRC
-toos encode in.raw -o image.toos --width 1920 --height 1080 \
-            --tier 444-high                # 档位预设（pf/bd/qp/矩阵随档）
-toos encode linear_f16.raw -o f16.toos --width 1920 --height 1080 \
-            --tier float-ultra             # 浮点档（输入 = float16 位型 planar）
-toos encode bayer.raw -o raw.toos --width 1920 --height 1080 --tier raw12-4
-toos benchmark image.toos --iters 20       # probe/validate/decode 分位计时
-```
+| 线性值 | 0 | 1 | 2 | 4 | 8 | 16 | 64 | 256 | 65504 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 原曲线 | 161 | 700 | 784 | 837 | 873 | 900 | 938 | 961 | 1023 |
+| 高光曲线 | 161 | 700 | 784 | 842 | 888 | 918 | 956 | 979 | 1023 |
 
-无 `--tier` 时整数默认 = 422 Ultra（qm0 qp58，V7-R2 rANS 熵 + RDO）；RAW 无 `--tier` 默认 = raw12-4；显式参数覆盖档位。全 22 档清单见 §5。
+例如线性值 64 在两条曲线中分别写成 938 和 956。同一个码值也会因曲线而代表不同亮度。对混合来源的序列，应逐帧读取标志。
 
-### 8.4 Python
+### Alpha 与透明边缘
 
-```python
-from topos_codec.topos_image_binding import ToposImageCodec   # 发布包；主仓库为 src.shared.codec.topos_image_binding
-img = ToposImageCodec()
-info = img.probe("image.toos")
-planes = img.decode("image.toos")            # numpy 零拷贝
-```
+**关联方式和存储精度是两个独立字段。** `alpha_presence` 区分无 Alpha、直通和预乘，`alpha_mode` 描述编码方式。整数图像可用 A16 无损或声明误差的近似模式。RAW 的第四个平面是蓝色相位。
 
-应用侧另有 `ToposImageSource`（单图）与 `ToposImageSequence`（序列）实现 MediaSource 协议，像素格式注册名与元数据键与视频链完全一致。
+FLOAT 的第四平面为可选的全分辨率覆盖率，必须是 [0, 1] 内的有限数。编码器逐位保存转换后的 binary16 Alpha，不对它压扩，也不自动预乘或反预乘 RGB。RGB 颜色仍采用有损压缩。缩小直通图像时要考虑覆盖率，否则完全透明像素中的颜色可能污染边缘。
 
-### 8.5 PNG 互转
+<a id="tiers"></a>
 
-```bash
-python scripts/toos_tools.py decode image.toos -o image.png     # 16-bit PNG
-python scripts/toos_tools.py encode image.png -o image.toos \
-       --bit-depth 10 --image-profile 1
-```
+## 3. 27 个编码预设
 
-YUV → PNG 转换被显式拒绝（不静默猜测 sRGB），杜绝色彩语义错误。
+`toos encode --tier` 接受下列 ID。显示名仅供识别，实际解码依据文件头。表中 MB/帧来自[预设清单](../docs/image/capability_manifest.json)的 1080p 参考值。素材、噪声和透明度都会改变结果。
 
-## 9. 性能
+### 整数与浮点
 
-release 构建、1080p 实拍素材（ADR-I010 口径）：
+| 预设 ID | 样本 | 位深 | QM | QP | 参考 MB/帧 |
+| --- | --- | --- | --- | --- | --- |
+| `422-low` | YUV 4:2:2 | 10 | 3 | 63 | 1.08 |
+| `422-medium` | YUV 4:2:2 | 10 | 1 | 61 | 1.29 |
+| `422-high` | YUV 4:2:2 | 10 | 1 | 58 | 1.71 |
+| `422-ultra` | YUV 4:2:2 | 10 | 0 | 58 | 2.86 |
+| `444-high` | GBR | 10 | 1 | 63 | 1.30 |
+| `444-ultra` | GBR | 10 | 0 | 58 | 3.40 |
+| `float-proxy` | FLOAT | 10 | 0 | 76 | 0.50 |
+| `float-lt` | FLOAT | 10 | 0 | 72 | 0.96 |
+| `float-standard` | FLOAT | 12 | 0 | 72 | 1.58 |
+| `float-hq` | FLOAT | 12 | 0 | 67 | 2.46 |
+| `float-xq` | FLOAT | 12 | 0 | 64 | 3.03 |
+| `float-low` | HALF | 16 | 0 | 82 | 0.38 |
+| `float-medium` | HALF | 16 | 0 | 72 | 0.99 |
+| `float-high` | HALF | 16 | 0 | 58 | 4.45 |
+| `float-ultra` | HALF | 16 | 0 | 44 | 5.75 |
 
-| 指标 | 数值 |
+未指定档位的常规整数编码默认用 `422-ultra`。QM 表示量化矩阵。以 `422-high` 和 `422-ultra` 为例，两者 QP 都为 58，使用的矩阵却不同，因此不能只按 QP 排序。两个 444 预设均为 10 位。12 位整数 GBR 使用显式的 Image XQ 配置。
+
+### RAW
+
+每行对应两种 CLI 预设。12 位使用 LOG0，16 位使用线性采样。输入按 R、Gr、Gb、B 顺序分成四个 uint16 小端平面。普通相机文件需要先解析并拆分相位。
+
+| 比率 | LOG0 · 12-bit | QP | Linear · 16-bit | QP | 名义 MB/帧 |
+| --- | --- | --- | --- | --- | --- |
+| 2:1 | `raw12-2` | 45 | `raw16-2` | 51 | 2.07 |
+| 4:1 | `raw12-4` | 59 | `raw16-4` | 72 | 1.04 |
+| 6:1 | `raw12-6` | 64 | `raw16-6` | 76 | 0.69 |
+| 8:1 | `raw12-8` | 66 | `raw16-8` | 78 | 0.52 |
+| 12:1 | `raw12-12` | 68 | `raw16-12` | 80 | 0.35 |
+| 16:1 | `raw12-16` | 70 | `raw16-16` | 82 | 0.26 |
+
+比率是质量档位标签。以 1920 × 1080 的单通道 16 位 Bayer 为例，原始采样占 4,147,200 字节。按 4:1 估算约 1.04 MB/帧。实际输出受画面影响，RAW 16 位预设也可能有量化损失。
+
+<a id="format"></a>
+
+## 4. 文件结构与序列写入
+
+| 层次 | 读写要点 |
 | --- | --- |
-| 编码（进程内，含保守余量） | 16–33 ms/帧 |
-| 解码（V2 VLC） | ≈ 13.9 ms/帧 |
-| 对照：PNG 8-bit 解码 | 31.5 ms（16-bit 56 ms）——**toos 解码快 2.3×** |
-| 同序列体积（VLC 转正后） | 12.3 → 3.28 MB/帧（−73%），为 PNG 8-bit 的 1.6×（qp61 档 ≈ 1.2×） |
-| probe（只读头部） | ≈ 0.017 ms |
+| 前导与目录 | 64 字节前导，目录每项 32 字节，封装整数使用大端序。按 `TPIM` 魔数识别文件 |
+| `IDSC` | 必需的 128 字节图像描述。记录尺寸、样本域、位深、颜色和 Alpha 语义 |
+| `PIXL` | 必需的单个 TPIC 帧内包。与 IDSC 交叉核对，最大 256 MiB |
+| 可选块 | `ICCP`、`OCIO`、`EXIF`、`XMP`、`THMB`、`HASH` 等。`TMET` 可带档位名称，`TRWM` 可带 RAW 显影信息 |
+| 限制 | 单边最大 16,384 像素，最多 64 个块。高噪声大图可能先达到包大小上限。当前不支持多图、分块 ROI 或 mipmap |
 
-封装层开销占整图解码 ≈2%（4K）~8%（1080p）；普通 pread 顺序读已达 ≈2.4 GB/s，mmap 保持关闭。
+**验证分三步。** `probe` 获取描述，`verify` 检查结构和各块 CRC，`verify --deep` 进一步读取完整 PIXL 并探测内部结构。交付验收还应解码像素，检查颜色、透明度和错误状态。未知的关键块会导致拒读。
 
-## 10. 完成度与边界（V1 Preview，如实声明）
+**序列由多个文件组成。** 在应用中用 `ToposImageSequenceEncoder` 逐帧写出。先在同一目录写临时文件，验证成功再替换目标。C 接口 `tc_image_write` 通过回调输出字节，调用方负责文件替换。帧号、帧率和缺帧策略由序列管理层维护。交换时建议附带帧范围、帧率和工作色域说明。
 
-- **已完成**：TPIM 解析/写入 + 安全基础设施、GBR 10-bit、12-bit + 元数据、完整 ABI + CLI + 原子写 + PNG 互转、性能实测；门禁 = 单测 + ASan/UBSan + fuzz + 38 项 ABI 符号钉死 + 5 组 image golden + 68 项 image pytest，旧视频 golden 零回归。
-- **有Deferred 的部分**：应用导出/缩略图/导入探测三处接线、UI/播放链接入、Windows/Linux 构建与 ABI smoke、1000+ 帧压测、OIIO 插件往返验收（源码已交付，待 SDK 环境）。
-- **明确范围外**：Nuke / Photoshop / After Effects 插件（后续独立立项）。
-- **开放风险（标题级）**：高熵 8K RGBA 逼近 256 MiB 包上限；上游 codec 演进与 image golden 的回归门（由 golden 门禁承接）。
+<a id="example"></a>
 
-## 11. 许可
+## 5. 可复现的 FLOAT 档位对照
 
-随 Topos Video Codec 以 **Apache License 2.0** 开源发布（见 `LICENSE`）。图片层与视频层同库同许可证。
+以下命令适用于 macOS 或 Linux 的 Bash 环境。准备 C11 编译器、CMake、Python 3.10 或更新版本，在仓库根目录执行。使用独立虚拟环境并让工具从当前构建目录加载动态库。多配置生成器的可执行文件可能在 `Release` 子目录。
 
-**商标说明**：PNG、TIFF 为各自相应组织的公开格式名称；OpenEXR/OpenImageIO 为其相应项目的名称。上述名称仅用于互操作性与对比性的事实描述。
+```bash
+cmake -S native -B build/release -DCMAKE_BUILD_TYPE=Release -DTOPOS_ENABLE_TESTS=ON
+cmake --build build/release --parallel
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -e '.[preview]'
+export PATH="$PWD/build/release:$PATH"
+unset TOPOS_CODEC_LIB
+cd "$(mktemp -d)" || exit 1
+```
 
-## 12. 规范文档索引
+下例在临时目录里生成一幅 **1024 × 256 的线性测试图**。绿、蓝通道包含不同方向的渐变，红通道每 16 像素切换一次，形成硬边。测试图包含负值和超白高光，无 Alpha。五档使用同一份小端 binary16 输入，按 G、B、R 排列。
 
-| 文档 | 内容 |
-| --- | --- |
-| `docs/topos_image_file_spec_v0.md` | TPIM 文件格式规范（v0 冻结） |
-| `docs/SDK.md` | 集成指南 |
-| `docs/capability_manifest.json` | 机器可读能力清单（色彩模式矩阵 / 档位） |
-| `docs/ADR-I001…I011` | 图片层全部架构决策记录 |
-| `docs/benchmark_protocol.md` | 性能测量协议 |
+```bash
+python3 - <<'PY'
+from pathlib import Path
+from subprocess import run
+
+import numpy as np
+from topos_codec import ToposImageCodec
+
+x = np.linspace(-0.5, 8, 1024, dtype=np.float32)
+y = np.linspace(0, 1, 256, dtype=np.float32)[:, None]
+g = x + y
+b = 8 * y + 0.25 * x
+r = np.where((np.arange(1024) // 16) % 2, g, b)
+src = np.stack([g, b, r]).astype("<f2")
+src.tofile("ramp.raw")
+codec = ToposImageCodec()
+for name in ("proxy", "lt", "standard", "hq", "xq"):
+    tier = "float-" + name
+    path = Path(tier + ".toos")
+    run(["toos", "encode", "ramp.raw", "-o", str(path), "--width", "1024",
+         "--height", "256", "--tier", tier], check=True)
+    planes, info, _ = codec.decode_float(str(path))
+    diff = np.abs(np.stack(planes).astype(np.float64) - src)
+    print(tier, path.stat().st_size, f"{diff.mean():.5f}", f"{diff.max():.5f}")
+PY
+```
+
+### 测得的文件体积与误差
+
+| 预设 | 文件字节数 | 平均绝对误差 | 最大绝对误差 |
+| --- | --- | --- | --- |
+| `float-proxy` | 10,800 | 0.04404 | 0.33594 |
+| `float-lt` | 15,224 | 0.03151 | 0.32812 |
+| `float-standard` | 22,078 | 0.01727 | 0.19531 |
+| `float-hq` | 34,111 | 0.00973 | 0.10156 |
+| `float-xq` | 43,776 | 0.00793 | 0.09375 |
+
+误差以线性光单位表示。计算时先把解码输出和原始 binary16 样本转为双精度，再统计三个通道全部样本的绝对差。字节数包含 TPIM 封装。结果来自本版 macOS x86_64 Release 构建。
+
+在这张图上，HQ 相对 Standard 的体积增加约 55%，平均绝对误差降低约 44%。XQ 进一步降低误差。渐变和规则条纹容易压缩，实际镜头的颗粒、透明遮罩和大面积高光都会改变结果。决定生产档位前，再用实际镜头比较曝光调整后的高光和边缘。
+
+### 检查文件与预览
+
+```bash
+toos probe float-hq.toos
+toos verify float-hq.toos --deep
+toos benchmark float-hq.toos --iters 20
+```
+
+探测结果应包含 `image_profile=5`、`sample_kind=2`、`float_curve=highlights` 和 12 位颜色码值。基准工具分开报告热缓存下的探测、验证和解码加逆映射时间。它不包含显示变换和屏幕呈现。
+
+```bash
+python3 - <<'PY'
+from topos_codec import ToposImageCodec
+
+planes, info, metadata = ToposImageCodec().decode_float(
+    "float-hq.toos", target_size=(512, 128)
+)
+green, blue, red = planes[:3]
+assert info.image_profile == 5 and info.sample_kind == 2
+assert green.shape == (128, 512)
+print(green.dtype, float(green.min()), float(green.max()))
+PY
+```
+
+<a id="api"></a>
+
+## 6. 接入与兼容性
+
+- **版本**　库版本、TPIM 文件版本和两套 ABI 分别编号。当前文件为 TPIM 1.0，图片结构体用 `TOPOS_IMAGE_ABI_VERSION = 1`，共享的 `topos_plane_view` 和 `topos_frame_output` 用 `TOPOS_CODEC_ABI_VERSION = 2`。用 `tc_image_query_capabilities` 的 `profiles_mask` 检查 Profile 5，再验证所需函数是否存在。
+- **整数和 HALF**　Python 整数图像用 `decode()`。HALF 用 `decode_float()`，C 中用 `tc_image_codes_to_half` 还原单调映射。HALF 的浮点预设同样使用有损量化。
+- **FLOAT 全分辨率**　对同一输入调用 `tc_image_probe`，准备好解码器和输出平面后调用 `tc_image_decode_float_prepared`。如果使用原始 `tc_image_decode`，将文件的 IDSC 标志传给 `tc_image_float_planes_to_half_ex`。第四平面已经是 binary16。
+- **FLOAT 预览**　符合条件的未滤波切片包可用 `tc_image_decode_float_preview_prepared` 做精确的 1/2、1/4 或 1/8 缩小。遇到 `TC_ERR_UNSUPPORTED_PROFILE` 时，先完整解码到线性空间再做面积缩放。Python 的 `preview` 可选依赖为软件缩放提供 OpenCV。
+
+## 规范与验证
+
+[图片 SDK](../docs/image/SDK.md) · [文件规范](../docs/image/topos_image_file_spec_v0.md) · [C 头文件](../native/include/topos_image.h) · [压扩测试](../native/tests/unit/test_float_map.c) · [CLI 一致性](../native/tests/conformance/image_float_cli.cmake) · [Python 往返测试](../python/tests/test_float_image.py)
 
 ---
 
-*Topos Image · Copyright (c) 2026 Topos Color 项目 · Apache License 2.0*
+Copyright © 2026 Topos Color project authors · [Apache License 2.0](../LICENSE) · [NOTICE](../NOTICE)

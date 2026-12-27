@@ -10,11 +10,21 @@
 #include <string.h>
 
 #include "image/image_container.h"
+#include "image/half_map.h"
+#include "codec/codec.h"
 
 #include "common/alloc.h"
 #include "common/checked.h"
 #include "common/crc32.h"
 #include "common/error.h"
+#include "common/port_mutex.h"
+
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__)) && !defined(_MSC_VER)
+#include <cpuid.h>
+#include <immintrin.h>
+#include "simd/dispatch.h"
+#define TCI_BOX_AVX2 1
+#endif
 
 #define TCI_IO_BUF_SIZE (64u * 1024u)
 
@@ -201,6 +211,7 @@ static int32_t tci_probe_impl(const topos_io* io, topos_image_info* out)
     uint32_t pixl_index = TC_IMG_MAX_CHUNKS;
     int has_iccp = 0;
     int has_ocio = 0;
+    int has_trwm = 0;
     for (uint32_t i = 0; i < out->preamble.directory_count; ++i) {
         const topos_image_dir_entry* e = &entries[i];
         const int critical = (e->chunk_flags & TC_IMG_CHUNK_FLAG_CRITICAL) != 0;
@@ -226,6 +237,12 @@ static int32_t tci_probe_impl(const topos_io* io, topos_image_info* out)
             has_iccp = 1;
         } else if (e->chunk_type == TC_IMG_CHUNK_OCIO) {
             has_ocio = 1;
+        } else if (e->chunk_type == TC_IMG_CHUNK_TRWM) {
+            if (has_trwm) {
+                tc_set_error(TC_IMG_ERR_METADATA_CONFLICT, "duplicate TRWM");
+                return TC_IMG_ERR_METADATA_CONFLICT;
+            }
+            has_trwm = 1;
         }
     }
     if (idsc_index == TC_IMG_MAX_CHUNKS || pixl_index == TC_IMG_MAX_CHUNKS) {
@@ -408,6 +425,55 @@ int32_t tc_image_query_decode_buffer(const topos_image_info* info, uint32_t plan
     return tc_frame_plane_geometry(&fo, plane, width, height);
 }
 
+/* Validate the header of the exact buffer handed to the decoder. A file
+ * may change between the short header probe and the full PIXL read. Never
+ * write into planes sized from a different header. No additional I/O. */
+static int32_t tci_read_decode_packet(const topos_io* io, const topos_image_info* info,
+                                      uint8_t** out, topos_frame_header* fh)
+{
+    const size_t size = (size_t)info->pixl_size; /* bounded by probe or prepared checks */
+    if (info->pixl_offset > io->length || size > io->length - info->pixl_offset) {
+        tc_set_error(TC_ERR_IO, "image decode: PIXL outside input");
+        return TC_ERR_IO;
+    }
+    uint8_t* packet = (uint8_t*)tc_alloc(size);
+    if (!packet) {
+        tc_set_error(TC_ERR_OUT_OF_MEMORY, "image decode PIXL alloc (%zu)", size);
+        return TC_ERR_OUT_OF_MEMORY;
+    }
+    int32_t rc = tci_read_at(io, info->pixl_offset, packet, size);
+    if (rc == TC_OK) { rc = tc_frame_header_decode(packet, size, fh); }
+    if (rc == TC_OK) { rc = tci_idsc_crosscheck(&info->idsc, fh, packet); }
+    if (rc == TC_OK && (fh->frame_packet_size != size ||
+        fh->visible_width != info->visible_width || fh->visible_height != info->visible_height ||
+        fh->plane_count != info->plane_count || fh->pixel_format != info->pixel_format ||
+        fh->bit_depth != info->bit_depth || fh->profile != info->profile ||
+        fh->alpha_mode != info->alpha_mode || fh->alpha_bit_depth != info->alpha_bit_depth ||
+        (fh->alpha_mode != 0u) != (info->has_alpha != 0u) ||
+        (fh->flags & 1u) != info->alpha_premultiplied)) {
+        tc_set_error(TC_IMG_ERR_CHUNK_CONFLICT, "image decode: packet geometry changed");
+        rc = TC_IMG_ERR_CHUNK_CONFLICT;
+    }
+    if (rc != TC_OK) { tc_free(packet); return rc; }
+    *out = packet;
+    return TC_OK;
+}
+
+/* No validation on failed decode: the output buffers may be uninitialized.
+ * The fourth plane is binary16 coverage, never a companded color sample. */
+static int32_t tci_check_decoded_alpha(int32_t rc, const topos_image_info* info,
+                                       const topos_plane_view* planes)
+{
+    if (rc >= 0 && info->idsc.sample_kind == TC_IMG_SAMPLE_KIND_FLOAT &&
+        info->idsc.alpha_mode == 1u &&
+        !tci_float_alpha_valid(planes[3].pixels, planes[3].stride,
+                               info->visible_width, info->visible_height)) {
+        tc_set_error(TC_ERR_MALFORMED, "FLOAT alpha must be finite binary16 in [0,1]");
+        return TC_ERR_MALFORMED;
+    }
+    return rc;
+}
+
 int32_t tc_image_decode(const topos_io* io,
                         const topos_plane_view planes[TC_FRAME_MAX_PLANES],
                         topos_frame_output* out_info)
@@ -448,15 +514,10 @@ int32_t tc_image_decode(const topos_io* io,
         strides[i] = planes[i].stride;
     }
 
-    /* 整读 PIXL（有界 ≤ 256 MiB；上界已在 probe 校验） */
-    uint8_t* pixl = (uint8_t*)tc_alloc((size_t)info.pixl_size);
-    if (pixl == NULL) {
-        tc_set_error(TC_ERR_OUT_OF_MEMORY, "image decode PIXL alloc (%llu)",
-                     (unsigned long long)info.pixl_size);
-        return TC_ERR_OUT_OF_MEMORY;
-    }
-    const int32_t rrc = tci_read_at(io, info.pixl_offset, pixl, (size_t)info.pixl_size);
-    if (rrc != TC_OK) { tc_free(pixl); return rrc; }
+    uint8_t* pixl = NULL;
+    topos_frame_header fh;
+    const int32_t rrc = tci_read_decode_packet(io, &info, &pixl, &fh);
+    if (rrc != TC_OK) { return rrc; }
 
     if (out_info != NULL) {
         memset(out_info, 0, sizeof(*out_info));
@@ -466,7 +527,274 @@ int32_t tc_image_decode(const topos_io* io,
     const int32_t drc = tc_frame_decode(pixl, (size_t)info.pixl_size,
                                         (uint16_t* const*)plane_ptrs, strides, out_info);
     tc_free(pixl);
-    return drc;
+    return tci_check_decoded_alpha(drc, &info, planes);
+}
+
+/* Decode inverse knots through binary16 first, just like full resolution.
+ * All half values, including subnormal coverage, are exact in binary32. */
+static float preview_half(uint16_t h)
+{
+    const uint32_t exponent = (h >> 10) & 31u;
+    const uint32_t mantissa = h & 1023u;
+    const float value = exponent ? (float)((uint64_t)(1024u + mantissa) << (exponent - 1u))
+                                 : (float)mantissa;
+    return (h & 0x8000u ? -value : value) * (1.0f / 16777216.0f);
+}
+
+static void reduce_linear(const tc_linear_preview* filter, const uint16_t* color,
+                          const uint16_t* alpha, uint32_t w, uint32_t rows,
+                          uint16_t* dst, size_t pitch)
+{
+    const unsigned d = filter->factor;
+    const float inv_area = 1.0f / (float)(d * d);
+    for (unsigned y = 0; y < rows; y += d) {
+        for (unsigned x = 0; x < w; x += d) {
+            float sum = 0.0f;
+            float weight = 0.0f;
+            for (unsigned j = 0; j < d; ++j) {
+                const size_t off = (size_t)(y + j) * w + x;
+                /* Match INTER_AREA's groups of four additions in binary32. */
+                float group = 0.0f, group_weight = 0.0f;
+                for (unsigned i = 0; i < d; ++i) {
+                    const size_t k = off + i;
+                    if (!alpha) {
+                        group += filter->color[color[k]];
+                    } else {
+                        const float a = filter->coverage[alpha[k] & 0x7fffu];
+                        if (!color) { group += a; }
+                        else if (filter->premult) {
+                            if (a != 0.0f) { group += filter->color[color[k]]; }
+                        } else {
+                            group += filter->color[color[k]] * a;
+                            group_weight += a;
+                        }
+                    }
+                    if ((i & 3u) == 3u) {
+                        sum += group;
+                        weight += group_weight;
+                        group = group_weight = 0.0f;
+                    }
+                }
+                sum += group;
+                weight += group_weight;
+            }
+            const float v = weight > 0.0f ? sum / weight : sum * inv_area;
+            dst[(y / d) * pitch + x / d] = tci_f32_to_half((const uint8_t*)&v);
+        }
+    }
+}
+
+#if defined(TCI_BOX_AVX2)
+/* Transpose before summing so each lane follows the scalar order exactly.
+ * Each half of the vector contains four independent groups of four. */
+__attribute__((target("avx2,f16c"), always_inline))
+static inline __m256 linear_add_row(__m256 sum, const __m256* v, unsigned d)
+{
+    if (d == 2u) { return _mm256_add_ps(sum, _mm256_hadd_ps(v[0], v[1])); }
+    const __m256 lo01 = _mm256_unpacklo_ps(v[0], v[1]), hi01 = _mm256_unpackhi_ps(v[0], v[1]);
+    const __m256 lo23 = _mm256_unpacklo_ps(v[2], v[3]), hi23 = _mm256_unpackhi_ps(v[2], v[3]);
+    __m256 group = _mm256_shuffle_ps(lo01, lo23, 0x44);
+    group = _mm256_add_ps(group, _mm256_shuffle_ps(lo01, lo23, 0xee));
+    group = _mm256_add_ps(group, _mm256_shuffle_ps(hi01, hi23, 0x44));
+    group = _mm256_add_ps(group, _mm256_shuffle_ps(hi01, hi23, 0xee));
+    sum = _mm256_add_ps(sum, group);
+    if (d == 8u) { sum = _mm256_add_ps(sum, _mm256_permute2f128_ps(group, group, 0x11)); }
+    return sum;
+}
+
+__attribute__((target("avx2,f16c"), always_inline))
+static inline void linear_boxes(const tc_linear_preview* filter, const uint16_t* color,
+                                const uint16_t* alpha, uint32_t w, uint32_t rows,
+                                uint16_t* dst, size_t pitch, unsigned d)
+{
+    const unsigned vectors = d == 2u ? 2u : 4u;
+    if (w % (8u * vectors)) { reduce_linear(filter, color, alpha, w, rows, dst, pitch); return; }
+    const __m256 zero = _mm256_setzero_ps();
+    for (unsigned y = 0; y < rows; y += d) {
+        for (unsigned x = 0; x < w; x += vectors * 8u) {
+            __m256 sum = zero, weight = zero;
+            for (unsigned j = 0; j < d; ++j) {
+                __m256 v[4], cov[4];
+                for (unsigned i = 0; i < vectors; ++i) {
+                    const size_t k = (size_t)(y + j) * w + x + i * 8u;
+                    if (alpha) {
+                        cov[i] = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(alpha + k)));
+                    } else { cov[i] = zero; }
+                    if (color) {
+                        const __m128i codes = _mm_loadu_si128((const __m128i*)(color + k));
+                        v[i] = _mm256_i32gather_ps(filter->color, _mm256_cvtepu16_epi32(codes), 4);
+                        if (alpha) {
+                            v[i] = filter->premult
+                                ? _mm256_and_ps(v[i], _mm256_cmp_ps(cov[i], zero, _CMP_GT_OQ))
+                                : _mm256_mul_ps(v[i], cov[i]);
+                        }
+                    } else { v[i] = cov[i]; }
+                }
+                sum = linear_add_row(sum, v, d);
+                if (color && alpha && !filter->premult) {
+                    weight = linear_add_row(weight, cov, d);
+                }
+            }
+            if (color && alpha && !filter->premult) {
+                const __m256 safe = _mm256_blendv_ps(_mm256_set1_ps(1.0f), weight,
+                                          _mm256_cmp_ps(weight, zero, _CMP_GT_OQ));
+                sum = _mm256_div_ps(sum, safe);
+            } else { sum = _mm256_mul_ps(sum, _mm256_set1_ps(1.0f / (float)(d * d))); }
+            if (d == 4u) {
+                sum = _mm256_permutevar8x32_ps(sum, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+            }
+            const __m128i half = _mm256_cvtps_ph(sum, _MM_FROUND_TO_NEAREST_INT);
+            __m128i* out = (__m128i*)(dst + (y / d) * pitch + x / d);
+            if (d == 8u) { _mm_storel_epi64(out, half); }
+            else if (d == 4u) { _mm_storeu_si128(out, half); }
+            else { _mm_storeu_si128(out, _mm_shuffle_epi32(half, _MM_SHUFFLE(3, 1, 2, 0))); }
+        }
+    }
+}
+
+__attribute__((target("avx2,f16c")))
+static void reduce_linear_avx2(const tc_linear_preview* filter, const uint16_t* color,
+                               const uint16_t* alpha, uint32_t w, uint32_t rows,
+                               uint16_t* dst, size_t pitch)
+{
+    switch (filter->factor) {
+    case 2u: linear_boxes(filter, color, alpha, w, rows, dst, pitch, 2u); break;
+    case 4u: linear_boxes(filter, color, alpha, w, rows, dst, pitch, 4u); break;
+    default: linear_boxes(filter, color, alpha, w, rows, dst, pitch, 8u); break;
+    }
+}
+#endif
+
+static tc_linear_preview preview_filter(const uint16_t* lut, unsigned depth, uint32_t flags,
+                                         unsigned factor, unsigned premult)
+{
+    static topos_mutex lock = TOPOS_MUTEX_INIT;
+    static float colors[4][4096], coverage[0x3c01];
+    static unsigned ready[4], coverage_ready;
+    /* Consecutive frames can use different curves even at the same depth. */
+    const unsigned index = (depth == 12u ? 1u : 0u) +
+                           (flags & TC_IMG_IDSC_FLAG_FLOAT_HIGHLIGHTS ? 2u : 0u);
+    topos_mutex_lock(&lock);
+    if (!ready[index]) {
+        if (!coverage_ready) {
+            for (unsigned i = 0; i <= 0x3c00u; ++i) { coverage[i] = preview_half((uint16_t)i); }
+            coverage_ready = 1u;
+        }
+        for (unsigned i = 0; i < (1u << depth); ++i) {
+            colors[index][i] = preview_half(lut[i]);
+        }
+        ready[index] = 1u;
+    }
+    topos_mutex_unlock(&lock);
+    tc_linear_preview filter = {factor, colors[index], coverage, premult, reduce_linear};
+#if defined(TCI_BOX_AVX2)
+    unsigned a, b, c, d;
+    if (tc_simd_avx2_enabled() && __get_cpuid(1, &a, &b, &c, &d) &&
+        (c & bit_F16C) != 0u) {
+        filter.reduce = reduce_linear_avx2;
+    }
+#endif
+    return filter;
+}
+
+static int32_t decode_prepared(const topos_io* io, const topos_image_info* info,
+                                tc_decoder* decoder,
+                                const topos_plane_view planes[TC_FRAME_MAX_PLANES],
+                                topos_frame_output* out_info, int linear, uint32_t tw, uint32_t th)
+{
+    if (io == NULL || info == NULL || decoder == NULL || planes == NULL ||
+        out_info == NULL || info->struct_size != (uint32_t)sizeof(*info) ||
+        info->abi_version != TOPOS_IMAGE_ABI_VERSION ||
+        info->pixl_size < TC_FRAME_HEADER_SIZE ||
+        info->pixl_size > TC_IMG_MAX_CHUNK_PIXL) {
+        tc_set_error(TC_ERR_INVALID_ARGUMENT, "image prepared decode: invalid arguments");
+        return TC_ERR_INVALID_ARGUMENT;
+    }
+    const int32_t idsc_rc = tci_idsc_validate(&info->idsc);
+    if (idsc_rc != TC_OK) { return idsc_rc; }
+    if (linear && info->idsc.sample_kind != TC_IMG_SAMPLE_KIND_FLOAT) {
+        tc_set_error(TC_ERR_UNSUPPORTED_PROFILE, "linear output requires a FLOAT image");
+        return TC_ERR_UNSUPPORTED_PROFILE;
+    }
+    uint8_t* packet = NULL;
+    topos_frame_header fh;
+    int32_t rc = tci_read_decode_packet(io, info, &packet, &fh);
+    if (rc != TC_OK) { return rc; }
+    const size_t size = fh.frame_packet_size;
+    /* Invert after the entire frame for layered, tiled or filtered
+     * packets. The default rANS2 path needs no extra pass. */
+    const int fused = linear && !(fh.flags & 4u) &&
+        (fh.version_major == 1u || fh.version_major == 2u ||
+         (fh.version_major == 7u && fh.entropy_mode == 7u));
+    const uint16_t* lut = linear ? tci_float_inverse_lut(fh.bit_depth, info->idsc.flags) : NULL;
+    if (linear && !lut) {
+        rc = TC_ERR_UNSUPPORTED_PROFILE;
+    } else if (tw) {
+        const uint32_t d = fh.visible_width / tw;
+        if (!fused || (d != 2u && d != 4u && d != 8u) ||
+            tw * d != fh.visible_width || th > fh.visible_height || th * d != fh.visible_height) {
+            rc = TC_ERR_UNSUPPORTED_PROFILE;
+        } else {
+            const tc_linear_preview filter = preview_filter(lut, fh.bit_depth, info->idsc.flags,
+                                                             d, fh.flags & 1u);
+            rc = tc_decoder_decode_mapped_ex(decoder, packet, size, planes, out_info, lut, &filter);
+        }
+        if (rc == TC_ERR_UNSUPPORTED_PROFILE) {
+            tc_set_error(rc, "FLOAT preview requires aligned 2:1, 4:1 or 8:1 slice reduction");
+        }
+    } else if (fused) {
+        rc = tc_decoder_decode_mapped(decoder, packet, size, planes, out_info, lut);
+    } else {
+        rc = tc_decoder_decode(decoder, packet, size, planes, out_info);
+        rc = tci_check_decoded_alpha(rc, info, planes);
+        if (linear && rc >= 0) {
+            const unsigned limit = 1u << fh.bit_depth;
+            for (unsigned p = 0; p < 3u; ++p) {
+                const size_t stride = planes[p].stride ? planes[p].stride : fh.visible_width;
+                for (unsigned y = 0; y < fh.visible_height; ++y) {
+                    uint16_t* row = planes[p].pixels + (size_t)y * stride;
+                    for (unsigned x = 0; x < fh.visible_width; ++x) {
+                        if (row[x] >= limit) {
+                            tc_free(packet);
+                            tc_set_error(TC_ERR_MALFORMED, "FLOAT code exceeds bit depth");
+                            return TC_ERR_MALFORMED;
+                        }
+                        row[x] = lut[row[x]];
+                    }
+                }
+            }
+        }
+    }
+    tc_free(packet);
+    return rc;
+}
+
+int32_t tc_image_decode_prepared(const topos_io* io, const topos_image_info* info,
+                                tc_decoder* decoder,
+                                const topos_plane_view planes[TC_FRAME_MAX_PLANES],
+                                topos_frame_output* out_info)
+{
+    return decode_prepared(io, info, decoder, planes, out_info, 0, 0u, 0u);
+}
+
+int32_t tc_image_decode_float_prepared(const topos_io* io, const topos_image_info* info,
+                                tc_decoder* decoder,
+                                const topos_plane_view planes[TC_FRAME_MAX_PLANES],
+                                topos_frame_output* out_info)
+{
+    return decode_prepared(io, info, decoder, planes, out_info, 1, 0u, 0u);
+}
+
+int32_t tc_image_decode_float_preview_prepared(const topos_io* io, const topos_image_info* info,
+                                tc_decoder* decoder, uint32_t target_width, uint32_t target_height,
+                                const topos_plane_view planes[TC_FRAME_MAX_PLANES],
+                                topos_frame_output* out_info)
+{
+    if (!target_width || !target_height) {
+        tc_set_error(TC_ERR_INVALID_ARGUMENT, "FLOAT preview requires nonzero dimensions");
+        return TC_ERR_INVALID_ARGUMENT;
+    }
+    return decode_prepared(io, info, decoder, planes, out_info, 1, target_width, target_height);
 }
 
 static int32_t tci_validate_preview_view(const topos_plane_view* view,
@@ -502,6 +830,12 @@ int32_t tc_image_decode_preview(const topos_io* io,
     topos_image_info info;
     int32_t rc = tci_probe_impl(io, &info);
     if (rc != TC_OK) { return rc; }
+    if (info.idsc.sample_kind == TC_IMG_SAMPLE_KIND_FLOAT &&
+        (target_width < info.visible_width || target_height < info.visible_height)) {
+        tc_set_error(TC_ERR_UNSUPPORTED_PROFILE,
+                     "FLOAT preview requires inverse mapping before linear resampling");
+        return TC_ERR_UNSUPPORTED_PROFILE;
+    }
     if (target_width > (uint32_t)info.visible_width ||
         target_height > (uint32_t)info.visible_height ||
         target_width > UINT16_MAX || target_height > UINT16_MAX) {
@@ -521,15 +855,9 @@ int32_t tc_image_decode_preview(const topos_io* io,
     target_out.struct_size = (uint32_t)sizeof(target_out);
     target_out.abi_version = TOPOS_CODEC_ABI_VERSION;
 
-    pixl = (uint8_t*)tc_alloc((size_t)info.pixl_size);
-    if (pixl == NULL) {
-        tc_set_error(TC_ERR_OUT_OF_MEMORY, "image preview PIXL alloc (%llu)",
-                     (unsigned long long)info.pixl_size);
-        result = TC_ERR_OUT_OF_MEMORY;
-        goto cleanup;
-    }
-    rc = tci_read_at(io, info.pixl_offset, pixl, (size_t)info.pixl_size);
-    if (rc != TC_OK) { result = rc; goto cleanup; }
+    topos_frame_header fh;
+    rc = tci_read_decode_packet(io, &info, &pixl, &fh);
+    if (rc != TC_OK) { return rc; }
 
     /* 查询一次 packet，只取得目标平面数量/格式。目标严格匹配固定比例时
      * 复用低频 reduced request；任意包围盒仍使用精确 scaled request。 */
@@ -582,7 +910,7 @@ int32_t tc_image_decode_preview(const topos_io* io,
 
 cleanup:
     tc_free(pixl);
-    return result;
+    return tci_check_decoded_alpha(result, &info, planes);
 }
 
 /* —— 阶段 3：可选 metadata chunk 受限读取 —— */
@@ -719,7 +1047,8 @@ int32_t tc_image_query_capabilities(topos_image_capabilities* out)
                          (1u << TC_IMG_PROFILE_HQ) |
                          (1u << TC_IMG_PROFILE_XQ) |
                          (1u << TC_IMG_PROFILE_RAW) |     /* TRAW（批 1） */
-                         (1u << TC_IMG_PROFILE_HALF_FLOAT); /* HALF（2026-09-19） */
+                         (1u << TC_IMG_PROFILE_HALF_FLOAT) |
+                         (1u << TC_IMG_PROFILE_FLOAT);
     out->metadata_mask = (1u << 0) | /* ICCP */
                          (1u << 1) | /* OCIO */
                          (1u << 2) | /* XMP */
@@ -746,6 +1075,7 @@ int32_t tc_image_derive_idsc(const void* packet, size_t size, uint8_t image_prof
     out->idsc_version_major = 1u;
     out->idsc_version_minor = 0u;
     out->flags = TC_IMG_IDSC_FLAG_ORIENTATION_NORMALIZED;
+    if (image_profile == TC_IMG_PROFILE_FLOAT) { out->flags |= TC_IMG_IDSC_FLAG_FLOAT_HIGHLIGHTS; }
 
     const uint8_t* bytes = (const uint8_t*)packet;
     topos_frame_header fh;
@@ -775,12 +1105,11 @@ int32_t tc_image_derive_idsc(const void* packet, size_t size, uint8_t image_prof
     out->channel_count = (uint8_t)(fh.pixel_format == 3u
                                        ? 4u
                                        : 3u + (fh.alpha_mode != 0u ? 1u : 0u));
-    /* HALF（spec §15）：image_profile 4 声明样本域为 half 码值映射；
-     * 其余 profile 恒 UINT。交叉规则（profile 4 ⇔ pf2/bd16/profile5 ⇔
-     * sample_kind=HALF）由 tci_idsc_validate/crosscheck 在 write 路径强制 */
-    out->sample_kind = (image_profile == TC_IMG_PROFILE_HALF_FLOAT)
-                           ? TC_IMG_SAMPLE_KIND_HALF
-                           : TC_IMG_SAMPLE_KIND_UINT;
+    /* Explicit envelope selection. A 10/12-bit GBR packet alone cannot
+     * distinguish an integer from a companded FLOAT sample. */
+    out->sample_kind = image_profile == TC_IMG_PROFILE_FLOAT ? TC_IMG_SAMPLE_KIND_FLOAT
+                       : image_profile == TC_IMG_PROFILE_HALF_FLOAT ? TC_IMG_SAMPLE_KIND_HALF
+                                                                     : TC_IMG_SAMPLE_KIND_UINT;
     out->valid_bit_depth = fh.bit_depth;
     out->container_bit_depth = (fh.bit_depth >= 12u) ? fh.bit_depth : 10u;
     out->storage_layout = TC_IMG_LAYOUT_PLANAR;

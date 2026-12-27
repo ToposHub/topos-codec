@@ -182,6 +182,8 @@ static void test_idsc_roundtrip_and_rules(void)
     /* 逐字段破坏 → 拒绝（抽查代表性规则） */
     const struct { size_t off; uint8_t val; int32_t want; } cases[] = {
         {12, 0x02, TC_IMG_ERR_BAD_DIRECTORY},      /* flags 未定义位 */
+        {15, 0x03, TC_IMG_ERR_CHUNK_CONFLICT},     /* FLOAT curve on UINT */
+        {15, 0x05, TC_IMG_ERR_BAD_DIRECTORY},      /* unknown low flag */
         {51, 0, TC_IMG_ERR_BAD_DIRECTORY},         /* orientation=0（LSB） */
         {55, 0, TC_IMG_ERR_BAD_DIRECTORY},         /* aspect_num=0（LSB） */
         {61, 5, TC_IMG_ERR_BAD_DIRECTORY},         /* channel_count */
@@ -189,15 +191,16 @@ static void test_idsc_roundtrip_and_rules(void)
          * 组合（image_profile≠4）上 → CHUNK_CONFLICT（不再是 reserved 拒绝；
          * HALF 档正例见 test_half_map） */
         {62, 1, TC_IMG_ERR_CHUNK_CONFLICT},
+        {62, 2, TC_IMG_ERR_CHUNK_CONFLICT},
         {63, 11, TC_IMG_ERR_BAD_DIRECTORY},        /* valid_bit_depth */
         {65, 2, TC_ERR_UNSUPPORTED_VERSION},       /* storage_layout reserved */
         {66, 3, TC_IMG_ERR_BAD_DIRECTORY},         /* subsampling reserved */
         {68, 3, TC_IMG_ERR_BAD_DIRECTORY},         /* alpha_presence reserved */
         {73, 9, TC_ERR_UNSUPPORTED_VERSION},       /* payload_major unknown */
         {72, 1, TC_ERR_UNSUPPORTED_VERSION},       /* codec_id reserved */
-        /* image_profile=4 已激活为 HALF_FLOAT：UINT 流携带 → CHUNK_CONFLICT
-         *（保留拒绝从 >4 起，test_half_map 覆盖 profile=5 负例） */
+        /* UINT cannot carry either floating-point envelope. */
         {75, 4, TC_IMG_ERR_CHUNK_CONFLICT},
+        {75, 5, TC_IMG_ERR_CHUNK_CONFLICT},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         uint8_t bad[TC_IMG_IDSC_SIZE];
@@ -302,8 +305,117 @@ static void test_crosscheck_sar_unspecified_equivalence(void)
     free(file);
 }
 
+static void test_float_envelope(uint8_t depth)
+{
+    topos_image_capabilities caps;
+    MT_CHECK_EQ_I64(tc_image_query_capabilities(&caps), TC_OK);
+    MT_CHECK((caps.profiles_mask & (1u << TC_IMG_PROFILE_FLOAT)) != 0);
+
+    packet_synth_cfg cfg = *packet_synth_cfg_at(PACKET_SYNTH_CFG_ODD);
+    cfg.pixel_format = 2u;
+    cfg.profile = 5u;
+    cfg.bit_depth = depth;
+    cfg.qmatrix_id = 0u;
+    uint8_t* packet = NULL;
+    size_t size = 0;
+    MT_CHECK_EQ_I64(packet_synth_build(&cfg, &packet, &size), TC_OK);
+    if (!packet) { return; }
+    topos_frame_header fh;
+    MT_CHECK_EQ_I64(tc_frame_header_decode(packet, size, &fh), TC_OK);
+    fh.color_primaries = 9u;
+    fh.color_transfer = 8u;
+    MT_CHECK_EQ_I64(tc_frame_header_encode(&fh, packet), TC_OK);
+
+    topos_image_write_params wp = {0};
+    wp.struct_size = sizeof(wp);
+    wp.abi_version = TOPOS_IMAGE_ABI_VERSION;
+    wp.pixl_data = packet;
+    wp.pixl_size = size;
+    MT_CHECK_EQ_I64(tc_image_derive_idsc(packet, size, TC_IMG_PROFILE_FLOAT, &wp.idsc), TC_OK);
+    MT_CHECK_EQ_U64(wp.idsc.sample_kind, TC_IMG_SAMPLE_KIND_FLOAT);
+    MT_CHECK_EQ_I64(tci_idsc_validate(&wp.idsc), TC_OK);
+    uint8_t file[32768];
+    image_mem_sink sink;
+    topos_io io;
+    image_mem_sink_init(&sink, file, sizeof(file), &io);
+    uint64_t written = 0;
+
+    /* A valid IDSC paired with a different packet must fail before publication. */
+    wp.idsc.color_primaries = 1u;
+    MT_CHECK_EQ_I64(tc_image_write(&wp, &io, &written), TC_IMG_ERR_CHUNK_CONFLICT);
+    MT_CHECK_EQ_U64(sink.len, 0u);
+    wp.idsc.color_primaries = 9u;
+    MT_CHECK_EQ_I64(tc_image_write(&wp, &io, &written), TC_OK);
+    free(packet);
+    if (!written) { return; }
+
+    image_mem_src src;
+    image_mem_src_init(&src, file, (size_t)written, &io);
+    topos_image_info info;
+    MT_CHECK_EQ_I64(tc_image_validate(&io, TC_IMG_VALIDATE_DEEP, &info), TC_OK);
+    MT_CHECK_EQ_U64(info.idsc.image_profile, TC_IMG_PROFILE_FLOAT);
+    MT_CHECK_EQ_U64(info.idsc.sample_kind, TC_IMG_SAMPLE_KIND_FLOAT);
+    MT_CHECK(info.idsc.flags & TC_IMG_IDSC_FLAG_FLOAT_HIGHLIGHTS);
+    MT_CHECK_EQ_U64(info.idsc.color_primaries, 9u);
+    MT_CHECK_EQ_U64(info.bit_depth, depth);
+    MT_CHECK_EQ_U64(info.plane_count, 3u);
+
+    topos_image_idsc bad;
+#define BAD_FLOAT(field, value) do { \
+        bad = info.idsc; bad.field = (value); \
+        MT_CHECK_EQ_I64(tci_idsc_validate(&bad), TC_IMG_ERR_CHUNK_CONFLICT); \
+    } while (0)
+    BAD_FLOAT(sample_kind, TC_IMG_SAMPLE_KIND_UINT);
+    BAD_FLOAT(sample_kind, TC_IMG_SAMPLE_KIND_HALF);
+    BAD_FLOAT(image_profile, TC_IMG_PROFILE_HQ);
+    BAD_FLOAT(image_profile, TC_IMG_PROFILE_HALF_FLOAT);
+    BAD_FLOAT(channel_model, TC_IMG_CHANNEL_MODEL_YUV);
+    BAD_FLOAT(subsampling, 1u);
+    BAD_FLOAT(chroma_siting, 1u);
+    BAD_FLOAT(codec_profile, 6u);
+    BAD_FLOAT(pixel_format, 1u);
+    BAD_FLOAT(container_bit_depth, 16u);
+    BAD_FLOAT(color_range, 0u);
+    BAD_FLOAT(color_primaries, 6u);
+    BAD_FLOAT(color_transfer, 13u);
+    BAD_FLOAT(color_matrix, 1u);
+#undef BAD_FLOAT
+    bad = info.idsc;
+    bad.channel_count = 4u;
+    bad.alpha_mode = 1u;
+    bad.alpha_presence = TC_IMG_ALPHA_STRAIGHT;
+    bad.alpha_bit_depth = 16u;
+    MT_CHECK_EQ_I64(tci_idsc_validate(&bad), TC_OK);
+    bad.alpha_presence = TC_IMG_ALPHA_PREMULT;
+    MT_CHECK_EQ_I64(tci_idsc_validate(&bad), TC_OK);
+    bad.alpha_bit_depth = 12u;
+    MT_CHECK_EQ_I64(tci_idsc_validate(&bad), TC_IMG_ERR_CHUNK_CONFLICT);
+    bad.alpha_mode = 2u;
+    MT_CHECK_EQ_I64(tci_idsc_validate(&bad), TC_IMG_ERR_CHUNK_CONFLICT);
+
+    topos_frame_output output = {0};
+    topos_plane_view views[TC_FRAME_MAX_PLANES] = {0};
+    MT_CHECK_EQ_I64(tc_image_decode_preview(&io, cfg.visible_w / 2u, cfg.visible_h / 2u,
+                                             views, &output), TC_ERR_UNSUPPORTED_PROFILE);
+    tc_decoder* decoder = NULL;
+    MT_CHECK_EQ_I64(tc_decoder_create(NULL, &decoder), TC_OK);
+    uint16_t planes[3][36 * 20];
+    for (unsigned i = 0u; i < 3u; ++i) {
+        views[i].struct_size = sizeof(views[i]);
+        views[i].abi_version = TOPOS_CODEC_ABI_VERSION;
+        views[i].pixels = planes[i];
+    }
+    MT_CHECK_EQ_I64(tc_image_decode_prepared(&io, &info, decoder, views, &output), TC_OK);
+    info.idsc.sample_kind = TC_IMG_SAMPLE_KIND_UINT;
+    MT_CHECK_EQ_I64(tc_image_decode_prepared(&io, &info, decoder, views, &output),
+                    TC_IMG_ERR_CHUNK_CONFLICT);
+    tc_decoder_destroy(decoder);
+}
+
 int main(void)
 {
+    test_float_envelope(10u);
+    test_float_envelope(12u);
     test_preamble_roundtrip();
     test_preamble_negative();
     test_dir_entry();

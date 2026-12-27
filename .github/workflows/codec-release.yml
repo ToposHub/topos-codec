@@ -36,6 +36,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install interoperability dependencies
+        if: ${{ inputs.run_tests && runner.os != 'Windows' }}
+        run: python -m pip install numpy av
       - name: Optional full gate before packaging
         if: ${{ inputs.run_tests && runner.os != 'Windows' }}
         run: bash native/run_tests.sh --skip-python

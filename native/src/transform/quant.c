@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "../entropy/scan.h"
+#include "../entropy/vlc.h"
 #include "../simd/dispatch.h"
 #include "transform/fastdiv.h"
 #include "transform/transform.h"
@@ -214,14 +215,32 @@ uint32_t tc_quant_step(uint16_t qm, uint32_t qp)
     return tc_quant_step_tbl(TC_QPTBL_CLASSIC, qm, qp);
 }
 
-uint32_t tc_quant_step_tbl(uint32_t table_sel, uint16_t qm, uint32_t qp)
+static inline uint32_t tc_quant_step_from_scale(uint16_t qm, uint32_t s)
 {
-    uint32_t s = tc_qp_scale_tbl(table_sel, qp);
     if (s == 0u) { return 0u; }
     /* v1.5 高 qp 域：qm 最大冻结值 655 × scale 7053950 ≈ 4.6e12 超出
      * uint32 —— 64 位中间量（每 slice 仅 ctx_init 64 次，非热路径）。 */
     uint32_t q = (uint32_t)((((uint64_t)qm * (uint64_t)s) + 128u) >> 8);
     return q == 0u ? 1u : q;
+}
+
+uint32_t tc_quant_step_tbl(uint32_t table_sel, uint16_t qm, uint32_t qp)
+{
+    return tc_quant_step_from_scale(qm, tc_qp_scale_tbl(table_sel, qp));
+}
+
+void tc_dequant_ctx_init_bd_tbl(tc_quant_ctx* ctx, const uint16_t qm[64],
+                               uint32_t qp, uint8_t bit_depth, uint32_t table_sel)
+{
+    const uint32_t scale = tc_qp_scale_tbl(table_sel, qp);
+    for (int i = 0; i < 64; ++i) {
+        ctx->Q[i] = tc_quant_step_from_scale(qm[i], scale);
+    }
+    ctx->f_clamp = 0;
+    if (bit_depth > 12u) {
+        const int64_t x = (int64_t)((1u << (bit_depth - 1u)) - 1u);
+        ctx->f_clamp = ((int64_t)TC_TRANSFORM_MAX_ABS_F * x) / 2047;
+    }
 }
 
 void tc_quant_block(const int32_t F[64], const uint16_t qm[64], uint32_t qp,
@@ -270,28 +289,28 @@ void tc_quant_ctx_init_bd_tbl(tc_quant_ctx* ctx, const uint16_t qm[64],
                               uint32_t qp, uint8_t bit_depth,
                               uint32_t table_sel)
 {
-    ctx->f_clamp = 0;
-    ctx->exact_div = (bit_depth > 12u) ? 1u : 0u;
-    if (ctx->exact_div != 0) {
-        /* |F|max ∝ max|x'|（12-bit 冻结域 2^24.4 @ |x'|≤2047 等比外推） */
-        const int64_t x = (int64_t)((1u << (bit_depth - 1u)) - 1u);
-        ctx->f_clamp = ((int64_t)TC_TRANSFORM_MAX_ABS_F * x) / 2047;
-    }
-    /* AC 死区 = Q/4（spec §7.4 冻结值；golden_transform/golden_codec 门禁）。
-     * 历史：TC_DZ_DEV 实验旋钮已于 P3 扫频后移除（2026-09-03 战役销账：
-     * dz 0~6/16 × 4 素材，工作码率区间 1.4~3.6 bpp 内 1/4 已最优，
-     * 见 docs/Topos_码率效率优化计划_2026-09-03.md §7）。DC 恒 0。 */
-    const uint32_t dz_num = 1u, dz_den = 4u;
+    tc_quant_ctx_init_bd_tbl_dz(ctx, qm, qp, bit_depth, table_sel, false);
+}
+
+void tc_quant_ctx_init_bd_tbl_dz(tc_quant_ctx* ctx, const uint16_t qm[64],
+                                 uint32_t qp, uint8_t bit_depth, uint32_t table_sel,
+                                 bool ac_deadzone_eighth)
+{
+    tc_dequant_ctx_init_bd_tbl(ctx, qm, qp, bit_depth, table_sel);
+    ctx->wide_div = (bit_depth > 12u) ? 1u : 0u;
+#if defined(__x86_64__) || defined(_M_X64)
+    ctx->avx2_fast_div = 1u;
+#endif
+    /* Preserve the reference Q/4 quantizer by default. Q/8 retains more
+     * AC contrast at Proxy rates. Neither changes reconstruction or DC. */
+    const uint32_t ac_deadzone_shift = ac_deadzone_eighth ? 3u : 2u;
     for (int i = 0; i < 64; ++i) {
-        uint32_t q = tc_quant_step_tbl(table_sel, qm[i], qp);
-        ctx->Q[i] = q;
+        const uint32_t q = ctx->Q[i];
         ctx->half[i] = q >> 1;
-        ctx->dz[i] = (i == 0) ? 0u
-            : (uint32_t)(((uint64_t)q * dz_num) / dz_den);
+        ctx->dz[i] = (i == 0) ? 0u : (q >> ac_deadzone_shift);
         tc_fastdiv_init(q, &ctx->fd[i]);
-        /* M10-6.3B：zigzag 孪生（v1.5 域：fd.shift ≤ 25 → 51−s ≥ 26 无移位
-         * UB；magic 恒 < 2^51 → m1 < 2^25 打包不变。域外大除数（>2^25−1，
-         * 冻结 qm×qp 不可达）时 magic=0 → 孪生全 0，SIMD 内核不达该域） */
+        /* Legacy split reciprocals also feed diagnostics token capture.
+         * Populate them for every depth, even with a separate wide divider. */
         uint64_t magic = ctx->fd[i].magic;
         if (magic == 0u) {
             magic = (UINT64_C(1) << (51u - ctx->fd[i].shift)) + 1u;
@@ -301,9 +320,31 @@ void tc_quant_ctx_init_bd_tbl(tc_quant_ctx* ctx, const uint16_t qm[64],
         ctx->dz_zz[zz] = ctx->dz[i];
         ctx->fd_zz_m1[zz] = (uint32_t)(magic >> 26);
         ctx->fd_zz_m0[zz] = (uint32_t)(magic & (UINT64_C(0x3FFFFFF)));
-        /* P-速⑥：自然序孪生（同 magic 拆分，自然索引） */
-        ctx->fd_nat_m1[i] = (uint32_t)(magic >> 26);
-        ctx->fd_nat_m0[i] = (uint32_t)(magic & (UINT64_C(0x3FFFFFF)));
+        ctx->fd_nat_m1[i] = ctx->fd_zz_m1[zz];
+        ctx->fd_nat_m0[i] = ctx->fd_zz_m0[zz];
+        if (ctx->wide_div) {
+            tc_fastdiv_init_wide(q, &ctx->fd[i]);
+        }
+#if defined(__x86_64__) || defined(_M_X64)
+        ctx->avx2_bias[i] = ctx->half[i] - ctx->dz[i];
+        if (q > TC_FASTDIV_D_MAX) {
+            ctx->avx2_fast_div = 0u;
+        } else if (ctx->fd[i].magic == 0u) {
+            ctx->avx2_multiplier[i] = 1u << 26;
+            ctx->avx2_shift[i] = 26u + ctx->fd[i].shift;
+        } else {
+            /* n = |F| + half - dz < 2^b after clamping, with b=26 for
+             * narrow and b=30 for bd≤16. For k=b+ceil(log2(Q)), the
+             * rounded-up reciprocal incurs error n*(m*Q-2^k) < 2^k.
+             * m fits in 32 bits and n*m fits in 64 bits for both bounds. */
+            const uint32_t shift = (ctx->wide_div ? 30u : 26u) + tc_vlc_bitlen32(q - 1u);
+            const uint64_t reciprocal = ctx->wide_div
+                ? (UINT64_C(1) << shift) / q
+                : (ctx->fd[i].magic - 1u) >> (51u - shift);
+            ctx->avx2_multiplier[i] = (uint32_t)(reciprocal + 1u);
+            ctx->avx2_shift[i] = shift;
+        }
+#endif
     }
 }
 
@@ -319,9 +360,8 @@ void tc_quant_block_ctx(const tc_quant_ctx* ctx, const int32_t F[64], int32_t q_
         const uint32_t num = mag + ctx->half[i];
         /* deadzone 分支不可预测（阶段 9）：三元选择供 cmov，fastdiv(0)=0 保持语义 */
         const uint32_t num_eff = num > ctx->dz[i] ? num - ctx->dz[i] : 0u;
-        /* 批 4：bd≥13 时 fastdiv magic 域（n ≤ 2^25）不再覆盖 → 真除法 */
-        const uint32_t qmag = ctx->exact_div
-            ? (ctx->Q[i] <= 1u ? num_eff : num_eff / ctx->Q[i])
+        const uint32_t qmag = ctx->wide_div
+            ? tc_fastdiv_apply_wide(num_eff, &ctx->fd[i])
             : tc_fastdiv_apply(num_eff, &ctx->fd[i]);
         q_out[i] = v < 0 ? -(int32_t)qmag : (int32_t)qmag;
     }
@@ -337,8 +377,8 @@ void tc_quant_block_zigzag(const tc_quant_ctx* ctx, const int32_t F[64], int32_t
         const uint32_t mag = (uint32_t)(v < 0 ? -v : v);
         const uint32_t num = mag + ctx->half[i];
         const uint32_t num_eff = num > ctx->dz[i] ? num - ctx->dz[i] : 0u;
-        const uint32_t qmag = ctx->exact_div
-            ? (ctx->Q[i] <= 1u ? num_eff : num_eff / ctx->Q[i])
+        const uint32_t qmag = ctx->wide_div
+            ? tc_fastdiv_apply_wide(num_eff, &ctx->fd[i])
             : tc_fastdiv_apply(num_eff, &ctx->fd[i]);
         /* 与 tc_quant_block_ctx 数值逐系数一致，仅散射到扫描位置 */
         q_out[kTcZigzagInv[i]] = v < 0 ? -(int32_t)qmag : (int32_t)qmag;

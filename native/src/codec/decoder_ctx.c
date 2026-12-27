@@ -57,6 +57,8 @@ int32_t tc_decoder_create(const topos_decoder_config* cfg, tc_decoder** out)
     tc_dec_alpha_pool_init(&dec->scratch.alpha);
     tc_dec_dc_pool_init(&dec->scratch.dc);
     tc_dec_intra_pool_init(&dec->scratch.intra);
+    dec->scratch.band_words = NULL;
+    dec->scratch.band_capacity = 0u;
     dec->batch_views = NULL;
     dec->batch_reqs = NULL;
     dec->batch_capacity = 0u;
@@ -87,6 +89,7 @@ void tc_decoder_destroy(tc_decoder* dec)
     tc_dec_alpha_pool_free(&dec->scratch.alpha);
     tc_dec_dc_pool_free(&dec->scratch.dc);
     tc_dec_intra_pool_free(&dec->scratch.intra);
+    tc_free(dec->scratch.band_words);
     dec->magic = 0u;
     tc_free(dec);
 }
@@ -239,6 +242,22 @@ int32_t tc_decoder_decode(tc_decoder* dec, const uint8_t* packet, size_t size,
                           const topos_plane_view out[TC_FRAME_MAX_PLANES],
                           topos_frame_output* info)
 {
+    return tc_decoder_decode_mapped(dec, packet, size, out, info, NULL);
+}
+
+int32_t tc_decoder_decode_mapped(tc_decoder* dec, const uint8_t* packet, size_t size,
+                          const topos_plane_view out[TC_FRAME_MAX_PLANES],
+                          topos_frame_output* info, const uint16_t* lut)
+{
+    return tc_decoder_decode_mapped_ex(dec, packet, size, out, info, lut, NULL);
+}
+
+int32_t tc_decoder_decode_mapped_ex(tc_decoder* dec, const uint8_t* packet, size_t size,
+                          const topos_plane_view out[TC_FRAME_MAX_PLANES],
+                          topos_frame_output* info, const uint16_t* lut,
+                          const tc_linear_preview* preview)
+{
+    if (preview && (!lut || !preview->reduce)) { return TC_ERR_INVALID_ARGUMENT; }
     if (!decoder_valid(dec)) {
         tc_set_error(TC_ERR_INVALID_ARGUMENT, "decoder handle invalid");
         return TC_ERR_INVALID_ARGUMENT;
@@ -261,6 +280,10 @@ int32_t tc_decoder_decode(tc_decoder* dec, const uint8_t* packet, size_t size,
     info->struct_size = (uint32_t)sizeof(topos_frame_output);
     info->abi_version = (uint32_t)TOPOS_CODEC_ABI_VERSION;
 
+    if (lut && (tc_v7b_packet_is(packet, size) || tc_packet_is_v8(packet, size))) {
+        tc_set_error(TC_ERR_UNSUPPORTED_PROFILE, "linear mapping requires slice decoding");
+        return TC_ERR_UNSUPPORTED_PROFILE;
+    }
     if (tc_v7b_packet_is(packet, size)) {
         topos_frame_header v7b_fh;
         int32_t v7b_rc = tc_v7_packet_header_decode(packet, size, &v7b_fh);
@@ -344,8 +367,8 @@ int32_t tc_decoder_decode(tc_decoder* dec, const uint8_t* packet, size_t size,
         }
     }
 
-    uint16_t* planes[TC_FRAME_MAX_PLANES];
-    size_t strides[TC_FRAME_MAX_PLANES];
+    uint16_t* planes[TC_FRAME_MAX_PLANES] = {NULL};
+    size_t strides[TC_FRAME_MAX_PLANES] = {0};
     for (uint32_t p = 0u; p < view.fh.plane_count; ++p) {
         planes[p] = out[p].pixels;
         strides[p] = out[p].stride;
@@ -353,6 +376,23 @@ int32_t tc_decoder_decode(tc_decoder* dec, const uint8_t* packet, size_t size,
     /* M0：scan 计时在 core 之前由调用方统计（tc_decode_slices 内聚合其余阶段） */
     const uint32_t workers = atomic_load_explicit(&dec->max_slice_workers,
                                                   memory_order_acquire);
+    if (lut) {
+        if (view.fh.pixel_format != 2u || (view.fh.flags & 4u) != 0u ||
+            (view.fh.bit_depth != 10u && view.fh.bit_depth != 12u)) {
+            return TC_ERR_UNSUPPORTED_PROFILE;
+        }
+        dec_frame_req req = {0};
+        req.view = &view;
+        req.info = info;
+        req.scratch = &dec->scratch;
+        req.nw_override = workers;
+        req.coefficient_limit = 63u;
+        req.output_lut = lut;
+        memcpy(req.planes, planes, sizeof(planes));
+        memcpy(req.strides, strides, sizeof(strides));
+        if (preview) { return tc_decode_linear_bands(&req, preview); }
+        return tc_decode_frames(&req, 1u);
+    }
     return tc_decode_slices(&view, planes, strides, &dec->scratch, info,
                             workers);
 }
@@ -399,8 +439,8 @@ int32_t tc_decoder_decode_request(tc_decoder* dec, const uint8_t* packet, size_t
             (request->mode == TC_DECODE_MODE_REDUCED && v7b_plan.scaled == 0u) ||
             (request->mode == TC_DECODE_MODE_AUTO_2K && v7b_plan.scaled == 0u)) {
             tc_v7b_decode_stats v7b_stats;
-            int32_t v7b_decode_rc = tc_v7b_frame_decode(
-                packet, size, TC_CODEC_AUTO_2K_MAX_DIM, TC_V7B_DECODE_FULL,
+            int32_t v7b_decode_rc = tc_v7b_frame_decode_ex(
+                packet, size, TC_CODEC_AUTO_2K_MAX_DIM, TC_V7B_DECODE_FULL, request->flags,
                 planes, strides, info, &v7b_stats);
             if (v7b_decode_rc == TC_OK) {
                 tc_dev_decode_stats_add_v7b(v7b_stats.bytes_read,
@@ -458,12 +498,12 @@ int32_t tc_decoder_decode_request(tc_decoder* dec, const uint8_t* packet, size_t
                                                   memory_order_acquire);
     if (!plan.scaled) {
         return tc_decode_slices_ex(&view, planes, strides, &dec->scratch, info,
-                                   workers, plan.drop_alpha);
+                                   workers, plan.drop_alpha, plan.no_deblock);
     }
     return tc_decode_slices_scaled_limit_ex(
         &view, planes, strides, &dec->scratch, info, workers,
         plan.target_width, plan.target_height, plan.coefficient_limit,
-        plan.drop_alpha);
+        plan.drop_alpha, plan.no_deblock);
 }
 
 int32_t tc_decoder_decode_surface(tc_decoder* dec, const uint8_t* packet, size_t size,
@@ -725,6 +765,7 @@ static int32_t tc_decoder_decode_batch_mode(
         r->scaled = plan.scaled;
         r->coefficient_limit = plan.coefficient_limit;
         r->skip_alpha = plan.drop_alpha;
+        r->no_deblock = plan.no_deblock;
         const size_t base = (size_t)i * TC_FRAME_MAX_PLANES; /* P1-17 */
         for (uint32_t p = 0u; p < TC_FRAME_MAX_PLANES; ++p) {
             r->planes[p] = out[base + p].pixels;

@@ -11,9 +11,14 @@
 
 #include "mini_test.h"
 #include "image/image_container.h"
+#include "image/half_map.h"
 #include "image_file_synth.h"
+#include "bitstream/packet.h"
+#include "codec/compact_alpha.h"
 #include "common/alloc.h"
 #include "common/crc32.h"
+#include "entropy/rans.h"
+#include "simd/dispatch.h"
 #include "packet_synth.h"
 
 /* —— 构造基准文件（64x32 + alpha mode1，覆盖多带与 alpha 平面） —— */
@@ -679,8 +684,599 @@ static void test_native_preview_downsample(void)
     free(file);
 }
 
+static topos_frame_config float_alpha_config(uint16_t w, uint16_t h,
+                                              uint8_t depth, uint8_t premult)
+{
+    topos_frame_config cfg = {0};
+    cfg.struct_size = sizeof(cfg);
+    cfg.abi_version = TOPOS_CODEC_ABI_VERSION;
+    cfg.visible_width = w;
+    cfg.visible_height = h;
+    cfg.profile = 5u;
+    cfg.pixel_format = 2u;
+    cfg.bit_depth = depth;
+    cfg.qp_base = 72u;
+    cfg.color_range = 1u;
+    cfg.color_primaries = 1u;
+    cfg.color_transfer = 8u;
+    cfg.alpha_mode = 1u;
+    cfg.alpha_bit_depth = 16u;
+    cfg.alpha_premultiplied = premult;
+    cfg.reserved[0] = 8u;
+    return cfg;
+}
+
+/* Exercise direct and cropped stores, including a damaged rANS state after
+ * the reusable tables have already been built. Check the entire pitch. */
+static void test_float_rans_reuse(uint8_t depth, uint16_t crop)
+{
+    enum { W = 64, H = 40, STRIDE = W + 3, N = H * STRIDE };
+    topos_frame_config cfg = float_alpha_config(W-crop, H-crop, depth, 0u);
+    cfg.alpha_mode = cfg.alpha_bit_depth = 0u;
+    cfg.slice_rows = 1u;
+    uint16_t src[3][N], dst[3][N], ref[3][N];
+    topos_frame_input in = {0};
+    in.struct_size = sizeof(in);
+    in.abi_version = TOPOS_CODEC_ABI_VERSION;
+    uint16_t* scalar[4] = {0};
+    topos_plane_view views[4] = {0};
+    for (unsigned p = 0; p < 3; ++p) {
+        for (size_t i = 0; i < N; ++i) {
+            src[p][i] = (uint16_t)(mt_rand_u64() & ((1u << depth)-1u));
+        }
+        in.planes[p] = src[p];
+        in.strides[p] = STRIDE;
+        scalar[p] = ref[p] + 1;
+        views[p].struct_size = sizeof(views[p]);
+        views[p].abi_version = TOPOS_CODEC_ABI_VERSION;
+        views[p].pixels = dst[p] + 1;
+        views[p].stride = STRIDE;
+    }
+    const size_t cap = tc_frame_packet_bound(&cfg);
+    uint8_t* pkt = malloc(cap);
+    tc_decoder* dec = NULL;
+    MT_CHECK(pkt != NULL);
+    if (!pkt) { return; }
+    topos_frame_stats stats = {0};
+    int32_t rc = tc_frame_encode(&cfg, &in, pkt, cap, &stats);
+    MT_CHECK_EQ_I64(rc, TC_OK);
+    if (rc != TC_OK) { goto done; }
+    topos_frame_output out = {0};
+    memset(ref, 0xff, sizeof(ref));
+    tc_dev_set_simd_mode(TC_SIMD_SCALAR);
+    rc = tc_frame_decode(pkt, stats.packet_size, scalar, in.strides, &out);
+    tc_dev_set_simd_mode(TC_SIMD_AUTO);
+    MT_CHECK_EQ_I64(rc, TC_OK);
+    MT_CHECK_EQ_I64(tc_decoder_create(NULL, &dec), TC_OK);
+    if (rc != TC_OK || !dec) { goto done; }
+    MT_CHECK_EQ_I64(tc_decoder_set_max_slice_workers(dec, 1u), TC_OK);
+    memset(dst, 0xff, sizeof(dst));
+    MT_CHECK_EQ_I64(tc_decoder_decode(dec, pkt, stats.packet_size, views, &out), TC_OK);
+    MT_CHECK(memcmp(dst, ref, sizeof(ref)) == 0);
+
+    topos_packet_view view;
+    rc = tc_packet_scan(pkt, stats.packet_size, &view);
+    MT_CHECK_EQ_I64(rc, TC_OK);
+    if (rc != TC_OK) { goto done; }
+    MT_CHECK_EQ_U64(view.fh.entropy_mode, 7u);
+    topos_slice_header sh = view.slices[0];
+    uint8_t* payload = pkt + (view.payloads[0] - pkt);
+    const size_t dc = payload[0] & 4u ? TC_RANS2_DC_CTX : 1u;
+    const unsigned model = payload[0] & 3u;
+    const size_t lvl = model == TC_RANS2_LVL_POS ? TC_RANS2_POS_CTX :
+                       model == TC_RANS2_LVL_PREV ? TC_RANS2_PREV_CTX : 1u;
+    const size_t prefix = 1u + dc*TC_RANS_DC_SYMS + TC_RANS_RUN_SYMS + lvl*TC_RANS_LVL_SYMS;
+    uint8_t saved[TC_RANS_STATE_BYTES];
+    MT_CHECK(prefix + sizeof(saved) <= sh.slice_payload_size);
+    if (prefix + sizeof(saved) > sh.slice_payload_size) { goto done; }
+    memcpy(saved, payload + prefix, sizeof(saved));
+    memset(payload + prefix, 0, sizeof(saved));
+    sh.slice_crc32 = tc_crc32(payload, sh.slice_payload_size);
+    MT_CHECK_EQ_I64(tc_slice_header_encode(&sh, payload - TC_SLICE_HEADER_SIZE), TC_OK);
+    MT_CHECK_EQ_I64(tc_decoder_decode(dec, pkt, stats.packet_size, views, &out), TC_WARN_CONCEALED);
+    memcpy(payload + prefix, saved, sizeof(saved));
+    MT_CHECK_EQ_I64(tc_slice_header_encode(&view.slices[0], payload - TC_SLICE_HEADER_SIZE), TC_OK);
+    memset(dst, 0xff, sizeof(dst));
+    tc_dev_set_alloc_fault(-1);
+    MT_CHECK_EQ_I64(tc_decoder_decode(dec, pkt, stats.packet_size, views, &out), TC_OK);
+    MT_CHECK_EQ_I64(tc_dev_alloc_count(), 0);
+    MT_CHECK(memcmp(dst, ref, sizeof(ref)) == 0);
+done:
+    tc_decoder_destroy(dec);
+    free(pkt);
+}
+
+/* The probe sees the original 53-byte header. Return a different valid
+ * one, with its own CRC and the same coded geometry, on the full read. */
+typedef struct changed_packet {
+    image_mem_src source;
+    uint64_t offset, size;
+    int change_width;
+} changed_packet;
+
+static int32_t read_changed_packet(void* ctx, uint64_t off, void* dst, size_t n)
+{
+    changed_packet* input = ctx;
+    int32_t rc = image_mem_read(&input->source, off, dst, n);
+    if (rc != TC_OK || off != input->offset || n != input->size) { return rc; }
+    topos_frame_header fh;
+    rc = tc_frame_header_decode(dst, n, &fh);
+    if (rc != TC_OK) { return rc; }
+    if (input->change_width) { ++fh.visible_width; }
+    else { fh.flags ^= 1u; }
+    return tc_frame_header_encode(&fh, dst);
+}
+
+/* FLOAT uses the existing lossless alpha codec, but alpha words are raw
+ * binary16, including signed zero. Keep padding outside the coverage check. */
+static void test_float_alpha(uint8_t depth, uint8_t premult, uint16_t tail, uint8_t compact)
+{
+    enum { W = 37, H = 19, STRIDE = W + 3, N = W * H };
+    topos_frame_config cfg = float_alpha_config(W, H, depth, premult);
+    cfg.reserved[7] = compact;
+    cfg.slice_rows = 1u;
+    uint16_t src[4][N];
+    for (unsigned i = 0; i < N; ++i) {
+        src[0][i] = 500u;
+        src[1][i] = 700u;
+        src[2][i] = 140u;
+        src[3][i] = (uint16_t)(mt_rand_u64() % 0x3c01u);
+    }
+    src[3][0] = 0u;
+    src[3][1] = 0x8000u;
+    src[3][2] = 0x3c00u;
+    src[3][N - 1] = tail;
+    topos_frame_input in = {0};
+    in.struct_size = sizeof(in);
+    in.abi_version = TOPOS_CODEC_ABI_VERSION;
+    for (unsigned p = 0; p < 4; ++p) { in.planes[p] = src[p]; }
+    const size_t cap = tc_frame_packet_bound(&cfg);
+    uint8_t* pkt = malloc(cap);
+    MT_CHECK(pkt != NULL);
+    if (!pkt) { return; }
+    topos_frame_stats stats = {0};
+    int32_t rc = tc_frame_encode(&cfg, &in, pkt, cap, &stats);
+    MT_CHECK_EQ_I64(rc, TC_OK);
+    if (rc != TC_OK) { free(pkt); return; }
+
+    topos_image_write_params wp = {0};
+    wp.struct_size = sizeof(wp);
+    wp.abi_version = TOPOS_IMAGE_ABI_VERSION;
+    wp.pixl_data = pkt;
+    wp.pixl_size = stats.packet_size;
+    MT_CHECK_EQ_I64(tc_image_derive_idsc(pkt, stats.packet_size, TC_IMG_PROFILE_FLOAT, &wp.idsc),
+                    TC_OK);
+    uint8_t file[65536];
+    image_mem_sink sink;
+    topos_io io;
+    image_mem_sink_init(&sink, file, sizeof(file), &io);
+    uint64_t written = 0;
+    wp.idsc.alpha_presence = premult ? TC_IMG_ALPHA_STRAIGHT : TC_IMG_ALPHA_PREMULT;
+    MT_CHECK_EQ_I64(tc_image_write(&wp, &io, &written), TC_IMG_ERR_CHUNK_CONFLICT);
+    MT_CHECK_EQ_U64(sink.len, 0u);
+    wp.idsc.alpha_presence = premult ? TC_IMG_ALPHA_PREMULT : TC_IMG_ALPHA_STRAIGHT;
+    MT_CHECK_EQ_I64(tc_image_write(&wp, &io, &written), TC_OK);
+    free(pkt);
+    if (!written) { return; }
+
+    image_mem_src source;
+    image_mem_src_init(&source, file, (size_t)written, &io);
+    topos_image_info info;
+    MT_CHECK_EQ_I64(tc_image_probe(&io, &info), TC_OK);
+    MT_CHECK_EQ_U64(info.alpha_premultiplied, premult);
+    MT_CHECK_EQ_U64(info.alpha_bit_depth, 16u);
+    MT_CHECK_EQ_U64(info.plane_count, 4u);
+    MT_CHECK_EQ_U64(info.has_alpha, 1u);
+
+    uint16_t dst[4][H][STRIDE];
+    topos_plane_view views[4] = {0};
+    for (unsigned p = 0; p < 4; ++p) {
+        views[p].struct_size = sizeof(views[p]);
+        views[p].abi_version = TOPOS_CODEC_ABI_VERSION;
+        views[p].pixels = &dst[p][0][0];
+        views[p].stride = STRIDE;
+    }
+    tc_decoder* decoder = NULL;
+    MT_CHECK_EQ_I64(tc_decoder_create(NULL, &decoder), TC_OK);
+    topos_frame_output out = {0};
+    const int32_t expected = tail == 0x8000u ? TC_OK : TC_ERR_MALFORMED;
+    uint16_t reference[3][H][W] = {0};
+    for (int mode = 0; mode < 4; ++mode) {
+        memset(dst, 0xff, sizeof(dst));
+        if (mode == 0) { rc = tc_image_decode(&io, views, &out); }
+        if (mode == 1) { rc = tc_image_decode_prepared(&io, &info, decoder, views, &out); }
+        if (mode == 2) { rc = tc_image_decode_preview(&io, W, H, views, &out); }
+        if (mode == 3) { rc = tc_image_decode_float_prepared(&io, &info, decoder, views, &out); }
+        MT_CHECK_EQ_I64(rc, expected);
+        if (rc != TC_OK) { continue; }
+        for (unsigned y = 0; y < H; ++y) {
+            for (unsigned p = 0; p < 3; ++p) {
+                if (mode == 0) {
+                    MT_CHECK_EQ_I64(tc_image_float_codes_to_half(dst[p][y], W, depth,
+                                                                reference[p][y]), TC_OK);
+                } else if (mode == 3) {
+                    MT_CHECK(memcmp(dst[p][y], reference[p][y], W*sizeof(uint16_t)) == 0);
+                }
+            }
+            MT_CHECK(memcmp(dst[3][y], src[3] + W*y, W*sizeof(uint16_t)) == 0);
+            for (unsigned x = W; x < STRIDE; ++x) { MT_CHECK_EQ_U64(dst[3][y][x], 0xffffu); }
+        }
+    }
+    if (expected == TC_OK) {
+        views[3].stride = SIZE_MAX;
+        MT_CHECK_EQ_I64(tc_image_decode_float_prepared(&io, &info, decoder, views, &out),
+                        TC_ERR_INVALID_ARGUMENT);
+        views[3].stride = STRIDE;
+        changed_packet input = {source, info.pixl_offset, info.pixl_size, premult};
+        topos_io changed = io;
+        changed.ctx = &input;
+        changed.read = read_changed_packet;
+        memset(dst, 0xff, sizeof(dst));
+        MT_CHECK_EQ_I64(tc_image_decode(&changed, views, &out), TC_IMG_ERR_CHUNK_CONFLICT);
+        MT_CHECK_EQ_I64(tc_image_decode_preview(&changed, W, H, views, &out),
+                        TC_IMG_ERR_CHUNK_CONFLICT);
+        MT_CHECK_EQ_I64(tc_image_decode_prepared(&changed, &info, decoder, views, &out),
+                        TC_IMG_ERR_CHUNK_CONFLICT);
+        MT_CHECK_EQ_I64(tc_image_decode_float_prepared(&changed, &info, decoder, views, &out),
+                        TC_IMG_ERR_CHUNK_CONFLICT);
+        for (unsigned p = 0; p < 4; ++p) { MT_CHECK_EQ_U64(dst[p][0][0], 0xffffu); }
+    }
+    info.alpha_premultiplied ^= 1u;
+    MT_CHECK_EQ_I64(tc_image_decode_prepared(&io, &info, decoder, views, &out),
+                    TC_IMG_ERR_CHUNK_CONFLICT);
+    tc_decoder_destroy(decoder);
+}
+
+static float reference_half(uint16_t word)
+{
+    const unsigned e = (word >> 10) & 31u;
+    float v = (float)(word & 1023u) / 16777216.0f;
+    if (e) {
+        v += 1.0f / 16384.0f;
+        v *= (float)(1u << (e - 1u));
+    }
+    return word & 0x8000u ? -v : v;
+}
+
+/* Keep the complete coded slice map, including whole blocks and slices
+ * outside the visible rectangle. Even a bad padding slice must be checked. */
+static void test_linear_padding(uint8_t* packet, size_t size, tc_decoder* dec,
+                                const topos_plane_view full[4], unsigned h)
+{
+    enum { W = 30, ROWS = 40, STRIDE = 67 };
+    topos_packet_view view;
+    MT_CHECK_EQ_I64(tc_packet_scan(packet, size, &view), TC_OK);
+    const unsigned count = view.fh.plane_count;
+    view.fh.visible_width = W;
+    view.fh.visible_height = (uint16_t)h;
+    MT_CHECK_EQ_I64(tc_frame_header_encode(&view.fh, packet), TC_OK);
+    topos_image_write_params wp = {0};
+    wp.struct_size = sizeof(wp);
+    wp.abi_version = TOPOS_IMAGE_ABI_VERSION;
+    wp.pixl_data = packet;
+    wp.pixl_size = size;
+    MT_CHECK_EQ_I64(tc_image_derive_idsc(packet, size, TC_IMG_PROFILE_FLOAT, &wp.idsc), TC_OK);
+    uint8_t file[65536];
+    image_mem_sink sink;
+    topos_io io;
+    image_mem_sink_init(&sink, file, sizeof(file), &io);
+    uint64_t length = 0u;
+    MT_CHECK_EQ_I64(tc_image_write(&wp, &io, &length), TC_OK);
+    image_mem_src src;
+    image_mem_src_init(&src, file, (size_t)length, &io);
+    topos_image_info info;
+    MT_CHECK_EQ_I64(tc_image_probe(&io, &info), TC_OK);
+    uint16_t dst[4][ROWS][STRIDE];
+    topos_plane_view planes[4] = {0};
+    for (unsigned p = 0; p < count; ++p) {
+        planes[p] = full[p];
+        planes[p].pixels = &dst[p][0][1];
+        planes[p].stride = STRIDE;
+    }
+    topos_frame_output out;
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        memset(dst, 0xff, sizeof(dst));
+        if (!pass) {
+            MT_CHECK_EQ_I64(tc_image_decode_float_preview_prepared(&io, &info, dec, W/2, h/2,
+                            planes, &out), TC_ERR_UNSUPPORTED_PROFILE);
+        } else {
+            if (pass == 2) {
+                MT_CHECK(view.slices[1].block_y0 * 8u >= h);
+                file[info.pixl_offset + (view.payloads[1] - packet)] ^= 1u;
+            }
+            MT_CHECK_EQ_I64(tc_image_decode_float_prepared(&io, &info, dec, planes, &out),
+                            pass == 2 ? TC_WARN_CONCEALED : TC_OK);
+            MT_CHECK_EQ_U64(out.concealed_slices, pass == 2);
+        }
+        for (unsigned p = 0; p < count; ++p) {
+            for (unsigned y = 0; y < ROWS; ++y) {
+                for (unsigned x = 0; x < STRIDE; ++x) {
+                    uint16_t expected = pass && y < h && x && x <= W
+                        ? full[p].pixels[y * full[p].stride + x - 1u] : 0xffffu;
+                    MT_CHECK(dst[p][y][x] == expected);
+                }
+            }
+        }
+    }
+}
+
+/* Compare against a full decode, including cropped final stripes, hidden
+ * colors, padded destination pitches and alternating scalar/SIMD calls. */
+static void test_linear_preview(uint8_t depth, uint8_t mode, uint8_t compact, uint16_t crop,
+                                uint8_t entropy)
+{
+    enum { W = 64, H = 40, PITCH = W / 2 + 3 };
+    const unsigned w = W - crop, h = H - crop;
+    topos_frame_config cfg = float_alpha_config((uint16_t)w, (uint16_t)h, depth, mode == 2u);
+    if (!mode) { cfg.alpha_mode = cfg.alpha_bit_depth = 0u; }
+    cfg.slice_rows = 2u;
+    cfg.reserved[0] = entropy;
+    cfg.reserved[7] = compact;
+    uint16_t samples[4][H][W], full[4][H][W];
+    uint16_t dst[4][H / 2][PITCH];
+    const unsigned count = mode ? 4u : 3u;
+    topos_frame_input in = {0};
+    in.struct_size = sizeof(in);
+    in.abi_version = TOPOS_CODEC_ABI_VERSION;
+    topos_plane_view source[4] = {0}, views[4] = {0};
+    for (unsigned p = 0; p < count; ++p) {
+        in.planes[p] = &samples[p][0][0];
+        in.strides[p] = W;
+        source[p].struct_size = sizeof(source[p]);
+        source[p].abi_version = TOPOS_CODEC_ABI_VERSION;
+        source[p].pixels = &full[p][0][0];
+        source[p].stride = W;
+        views[p] = source[p];
+        views[p].pixels = &dst[p][0][1];
+        views[p].stride = PITCH;
+        for (unsigned y = 0; y < h; ++y) {
+            for (unsigned x = 0; x < w; ++x) {
+                const uint16_t matte[] = {0u, 0x8000u, 1u, 0x3000u, 0x3800u, 0x3c00u};
+                samples[p][y][x] = p == 3u ? (x < 8u ? 0u : matte[(y + x) % 6u])
+                    : p == 1u && x >= 32u ? 512u
+                    : (uint16_t)((mt_rand_u64() % 800u + 32u) << (depth - 10u));
+            }
+        }
+    }
+    const size_t cap = tc_frame_packet_bound(&cfg);
+    uint8_t* packet = malloc(cap);
+    MT_CHECK(packet != NULL);
+    if (!packet) { return; }
+    tc_decoder* dec = NULL;
+    MT_CHECK_EQ_I64(tc_decoder_create(NULL, &dec), TC_OK);
+    for (unsigned bad = 0; bad <= !!mode; ++bad) {
+        if (bad) { samples[3][h-1][w-1] = 0x8001u; }
+        topos_frame_stats stats = {0};
+        int32_t rc = tc_frame_encode(&cfg, &in, packet, cap, &stats);
+        MT_CHECK_EQ_I64(rc, TC_OK);
+        if (rc != TC_OK) { break; }
+        topos_image_write_params wp = {0};
+        wp.struct_size = sizeof(wp);
+        wp.abi_version = TOPOS_IMAGE_ABI_VERSION;
+        wp.pixl_data = packet;
+        wp.pixl_size = stats.packet_size;
+        MT_CHECK_EQ_I64(tc_image_derive_idsc(packet, stats.packet_size, TC_IMG_PROFILE_FLOAT,
+                                             &wp.idsc), TC_OK);
+        uint8_t file[65536];
+        image_mem_sink sink;
+        topos_io io;
+        image_mem_sink_init(&sink, file, sizeof(file), &io);
+        uint64_t length = 0u;
+        MT_CHECK_EQ_I64(tc_image_write(&wp, &io, &length), TC_OK);
+        image_mem_src src;
+        image_mem_src_init(&src, file, (size_t)length, &io);
+        topos_image_info info;
+        MT_CHECK_EQ_I64(tc_image_probe(&io, &info), TC_OK);
+        topos_frame_output out;
+        if (bad) {
+            MT_CHECK_EQ_I64(tc_image_decode_float_preview_prepared(&io, &info, dec, w/2, h/2,
+                            views, &out), TC_ERR_MALFORMED);
+            break;
+        }
+        MT_CHECK_EQ_I64(tc_image_decode_float_prepared(&io, &info, dec, source, &out), TC_OK);
+        MT_CHECK_EQ_I64(tc_image_decode_preview(&io, w/2, h/2, views, &out), TC_ERR_UNSUPPORTED_PROFILE);
+        MT_CHECK_EQ_I64(tc_image_decode_float_preview_prepared(&io, &info, dec, w/2, h/2+1u,
+                        views, &out), TC_ERR_UNSUPPORTED_PROFILE);
+        views[0].stride = SIZE_MAX;
+        MT_CHECK_EQ_I64(tc_image_decode_float_preview_prepared(&io, &info, dec, w/2, h/2,
+                        views, &out), TC_ERR_INVALID_ARGUMENT);
+        views[0].stride = PITCH;
+        /* The first allocation is PIXL, the second is the cold stripe arena.
+         * Failed growth must leave the decoder usable for the next call. */
+        tc_dev_set_alloc_fault(2);
+        rc = tc_image_decode_float_preview_prepared(&io, &info, dec, w/2, h/2, views, &out);
+        tc_dev_set_alloc_fault(0);
+        MT_CHECK_EQ_I64(rc, TC_ERR_OUT_OF_MEMORY);
+        for (unsigned d = 2; d <= 8; d *= 2) {
+            if (w % d || h % d) { continue; }
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                memset(dst, 0xff, sizeof(dst));
+                tc_dev_set_simd_mode(pass ? TC_SIMD_AUTO : TC_SIMD_SCALAR);
+                MT_CHECK_EQ_I64(tc_decoder_set_max_slice_workers(dec, pass ? 4u : 1u), TC_OK);
+                rc = tc_image_decode_float_preview_prepared(&io, &info, dec, w/d, h/d, views, &out);
+                tc_dev_set_simd_mode(TC_SIMD_AUTO);
+                MT_CHECK_EQ_I64(rc, TC_OK);
+                if (rc != TC_OK) { continue; }
+                MT_CHECK_EQ_U64(out.visible_width, w/d);
+                MT_CHECK_EQ_U64(out.visible_height, h/d);
+                MT_CHECK_EQ_U64(out.concealed_slices, 0u);
+                for (unsigned p = 0; p < count; ++p) {
+                    for (unsigned y = 0; y < h; y += d) {
+                        MT_CHECK(dst[p][y/d][0] == 0xffffu && dst[p][y/d][1+w/d] == 0xffffu);
+                        for (unsigned x = 0; x < w; x += d) {
+                            float sum = 0.0f, weight = 0.0f;
+                            for (unsigned j = y; j < y+d; ++j) {
+                                float group = 0.0f, coverage = 0.0f;
+                                for (unsigned i = x; i < x+d; ++i) {
+                                    const float a = mode ? reference_half(full[3][j][i]) : 1.0f;
+                                    const float v = reference_half(full[p][j][i]);
+                                    group += p == 3u ? a : mode == 2u ? (a ? v : 0.0f) : v * a;
+                                    coverage += a;
+                                    if ((i-x) % 4u == 3u || i+1u == x+d) {
+                                        sum += group;
+                                        weight += coverage;
+                                        group = coverage = 0.0f;
+                                    }
+                                }
+                            }
+                            const float v = sum / (mode == 1u && p != 3u && weight > 0.0f
+                                                   ? weight : (float)(d*d));
+                            const uint16_t expected = tci_f32_to_half((const uint8_t*)&v);
+                            const uint16_t got = dst[p][y/d][x/d+1u];
+                            MT_CHECK(got == expected || !((got | expected) & 0x7fffu));
+                        }
+                    }
+                }
+            }
+        }
+        MT_CHECK_EQ_I64(tc_image_decode_float_prepared(&io, &info, dec, source, &out), TC_OK);
+        file[info.pixl_offset + TC_FRAME_HEADER_SIZE + TC_SLICE_HEADER_SIZE] ^= 1u;
+        MT_CHECK_EQ_I64(tc_image_decode_float_preview_prepared(&io, &info, dec, w/2, h/2,
+                        views, &out), TC_WARN_CONCEALED);
+        MT_CHECK_EQ_U64(out.concealed_slices, 1u);
+        MT_CHECK_EQ_U64(out.slice_status[0], TC_FRAME_SLICE_CONCEALED);
+        if (!crop) {
+            test_linear_padding(packet, stats.packet_size, dec, source, 4u);
+            test_linear_padding(packet, stats.packet_size, dec, source, 16u);
+        }
+    }
+    tc_decoder_destroy(dec);
+    free(packet);
+}
+
+/* V7-R2 linear GBR mode 1. Each row has 32-sample groups and a coded
+ * tail of 0/8/16/24. Use an odd stride and offset both planes by a word
+ * to exercise misaligned rows, slice boundaries and edge padding. */
+static void test_compact_alpha(uint16_t width, uint8_t depth, uint8_t compact)
+{
+    enum { H = 35 };
+    const size_t stride = (width + 3u) | 1u;
+    const size_t pitch = H * stride + 1u;
+    topos_frame_config cfg = float_alpha_config(width, H, depth, depth == 12u);
+    cfg.slice_rows = 2u;
+    cfg.reserved[7] = compact;
+    const size_t cap = tc_frame_packet_bound(&cfg);
+    uint8_t* pkt = malloc(cap);
+    uint16_t* buf = calloc(8u * pitch, sizeof(*buf));
+    MT_CHECK(buf && pkt && cap);
+    if (!buf || !pkt || !cap) { goto done; }
+
+    topos_frame_input in = {0};
+    in.struct_size = sizeof(in);
+    in.abi_version = TOPOS_CODEC_ABI_VERSION;
+    size_t strides[4];
+    uint16_t* dst[4];
+    for (size_t p = 0; p < 4; ++p) {
+        in.planes[p] = buf + pitch*p + 1;
+        dst[p] = buf + pitch*(4u + p) + 1;
+        strides[p] = in.strides[p] = stride;
+    }
+    uint16_t* alpha = buf + pitch*3u + 1;
+    /* Rows 0..15 constant, 16..31 repeated, 32..34 mixed. */
+    for (size_t x = 0; x < width; ++x) {
+        const uint16_t repeated = (uint16_t)(mt_rand_u64() % 0x3c01u);
+        for (size_t y = 0; y < 16; ++y) {
+            alpha[y*stride+x] = 0x8000u;
+            alpha[(y+16u)*stride+x] = repeated;
+        }
+        alpha[32u*stride+x] = x % 2u ? 0x3c00u : 0u;
+        alpha[33u*stride+x] = (uint16_t)(mt_rand_u64() % 0x3c01u);
+        /* On wider rows, copy one group, then a flat group, then mixed. */
+        alpha[34u*stride+x] = width >= 64 && x < 32 ? alpha[33u*stride+x] :
+                              width >= 64 && x < 64 ? 0u : (x % 3u ? 0x8000u : 0x3c00u);
+    }
+    memset(dst[3]-1, 0xff, pitch*sizeof(*buf));
+    topos_frame_stats stats = {0};
+    int32_t rc = tc_frame_encode(&cfg, &in, pkt, cap, &stats);
+    MT_CHECK_EQ_I64(rc, TC_OK);
+    if (rc != TC_OK) { goto done; }
+    topos_packet_view view;
+    rc = tc_packet_scan(pkt, stats.packet_size, &view);
+    MT_CHECK_EQ_I64(rc, TC_OK);
+    if (rc != TC_OK) { goto done; }
+    MT_CHECK_EQ_U64(view.fh.version_major, 7u);
+    MT_CHECK_EQ_U64(view.fh.entropy_mode, 7u);
+    MT_CHECK_EQ_U64(view.slice_count, 12u);
+    for (unsigned i = 0; i < view.slice_count; ++i) {
+        const topos_slice_header* sh = &view.slices[i];
+        MT_CHECK_EQ_U64(view.slice_crc_ok[i], 1u);
+        MT_CHECK_EQ_U64(sh->k3, sh->plane == 3u ? compact : 0u);
+    }
+    topos_frame_output out = {0};
+    out.struct_size = sizeof(out);
+    out.abi_version = TOPOS_CODEC_ABI_VERSION;
+    rc = tc_frame_decode(pkt, stats.packet_size, dst, strides, &out);
+    MT_CHECK_EQ_I64(rc, TC_OK);
+    if (rc != TC_OK) { goto done; }
+    MT_CHECK_EQ_U64(dst[3][-1], 0xffffu);
+    for (size_t y = 0; y < H; ++y) {
+        MT_CHECK(memcmp(dst[3] + stride*y, alpha + stride*y, width*sizeof(*alpha)) == 0);
+        for (size_t x = width; x < stride; ++x) {
+            MT_CHECK_EQ_U64(dst[3][y*stride+x], 0xffffu);
+        }
+    }
+    if (compact) {
+        /* The symbol reader must reject truncated payloads, a repeat
+         * without history, and a group copy on the band's first row. */
+        const unsigned i = view.slice_count - 1u;
+        topos_slice_header sh = view.slices[i];
+        const size_t w = view.fh.plane_coded_w[3];
+        uint16_t sample;
+        --sh.slice_payload_size;
+        MT_CHECK_EQ_I64(tc_compact_alpha_decode(view.payloads[i], &sh, &view.fh, buf, buf+w,
+                                                &sample, 1, 1, 1), TC_ERR_MALFORMED);
+        const uint8_t invalid[][2] = {{0, 0}, {128, 0}, {129, 0}, {128, 255}};
+        sh.slice_payload_size = 2;
+        for (size_t j = 0; j < sizeof(invalid)/sizeof(invalid[0]); ++j) {
+            MT_CHECK_EQ_I64(tc_compact_alpha_decode(invalid[j], &sh, &view.fh, buf, buf+w,
+                                                    &sample, 1, 1, 1), TC_ERR_MALFORMED);
+        }
+        topos_frame_header bad = view.fh;
+        bad.entropy_mode = 8u; /* V7-R3 */
+        MT_CHECK_EQ_I64(tc_slice_map_validate(&bad, view.slices, view.slice_count), TC_ERR_MALFORMED);
+        bad = view.fh;
+        bad.alpha_mode = 2u;
+        bad.alpha_bit_depth = 12u;
+        MT_CHECK_EQ_I64(tc_slice_map_validate(&bad, view.slices, view.slice_count), TC_ERR_MALFORMED);
+        bad = view.fh;
+        bad.color_transfer = 1u;
+        MT_CHECK_EQ_I64(tc_slice_map_validate(&bad, view.slices, view.slice_count), TC_ERR_MALFORMED);
+        view.slices[0].k3 = 1u;
+        MT_CHECK_EQ_I64(tc_slice_map_validate(&view.fh, view.slices, view.slice_count), TC_ERR_MALFORMED);
+        view.slices[0].k3 = 0u;
+        view.slices[view.slice_count-1u].k3 = 2u;
+        MT_CHECK_EQ_I64(tc_slice_map_validate(&view.fh, view.slices, view.slice_count), TC_ERR_MALFORMED);
+    }
+done:
+    free(pkt);
+    free(buf);
+}
+
 int main(void)
 {
+    for (uint8_t d = 10; d <= 12; d += 2) {
+        test_float_rans_reuse(d, 0u);
+        test_float_rans_reuse(d, 1u);
+        test_linear_preview(d, 0u, 0u, 0u, 8u);
+        test_linear_preview(d, 1u, 0u, 0u, 8u);
+        test_linear_preview(d, 2u, 1u, 0u, 8u);
+        test_linear_preview(d, 1u, 1u, 2u, 8u);
+        test_linear_preview(d, 1u, 0u, 0u, 0u);
+        test_linear_preview(d, 2u, 0u, 0u, 1u);
+        const uint16_t widths[] = {8, 16, 24, 32, 33, 39, 40, 48, 56, 64, 65, 1921};
+        for (size_t i = 0; i < sizeof(widths)/sizeof(widths[0]); ++i) {
+            test_compact_alpha(widths[i], d, 0u);
+            test_compact_alpha(widths[i], d, 1u);
+        }
+        for (uint8_t compact = 0; compact <= 1; ++compact) {
+            test_float_alpha(d, 0, 0x8000u, compact);
+            test_float_alpha(d, 1, 0x8000u, compact);
+            test_float_alpha(d, 0, 0x8001u, compact); /* negative subnormal */
+            test_float_alpha(d, 1, 0x3c01u, compact); /* next half above one */
+            test_float_alpha(d, 0, 0x7c00u, compact); /* infinity */
+            test_float_alpha(d, 1, 0x7e00u, compact); /* NaN */
+        }
+    }
     test_probe_validate_decode_ok();
     test_bad_magic_and_truncation();
     test_bitflip_sweep();

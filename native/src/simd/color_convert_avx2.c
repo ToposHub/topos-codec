@@ -1,4 +1,4 @@
-/* color_convert 的 AVX2 内核（u8 输入族；2026-09-04 P-速③b）。
+/* color_convert 的 AVX2 内核（u8/u16 输入族；2026-09-04 P-速③b）。
  *
  * 与 color_convert.c 标量路径**逐位一致**（契约推导见 color_convert_simd.h）：
  *  - div_ps/div_ss 同为 IEEE 正确舍入；round_ps(NE)=rintf 默认舍入；
@@ -107,8 +107,53 @@ static TOPOS_SIMD_TARGET void store4_box(uint16_t* dst, __m256 q, __m128 half)
     _mm_storel_epi64((__m128i*)dst, v);
 }
 
+/* Eight 16-bit pixels occupy exactly 48 or 64 bytes. Load only complete
+ * blocks. The scalar callback handles odd widths and the remaining pixels. */
+static TOPOS_SIMD_TARGET void unpack16(const uint8_t* src, uint32_t nch,
+                                       __m128i* first, __m128i* green,
+                                       __m128i* last, __m128i* alpha)
+{
+    const __m128i a = _mm_loadu_si128((const __m128i*)src);
+    const __m128i b = _mm_loadu_si128((const __m128i*)(src + 16));
+    const __m128i c = _mm_loadu_si128((const __m128i*)(src + 32));
+    if (nch == 4u) {
+        const __m128i d = _mm_loadu_si128((const __m128i*)(src + 48));
+        const __m128i even0 = _mm_unpacklo_epi16(a, b);
+        const __m128i odd0  = _mm_unpackhi_epi16(a, b);
+        const __m128i even1 = _mm_unpacklo_epi16(c, d);
+        const __m128i odd1  = _mm_unpackhi_epi16(c, d);
+        const __m128i fg0 = _mm_unpacklo_epi16(even0, odd0);
+        const __m128i fg1 = _mm_unpacklo_epi16(even1, odd1);
+        const __m128i la0 = _mm_unpackhi_epi16(even0, odd0);
+        const __m128i la1 = _mm_unpackhi_epi16(even1, odd1);
+        *first = _mm_unpacklo_epi64(fg0, fg1);
+        *green = _mm_unpackhi_epi64(fg0, fg1);
+        *last  = _mm_unpacklo_epi64(la0, la1);
+        *alpha = _mm_unpackhi_epi64(la0, la1);
+    } else {
+        /* Byte pairs at offsets 0, 6, ... 42, shifted by the channel.
+         * Negative shuffle indices zero lanes belonging to another block. */
+        *first = _mm_or_si128(
+            _mm_shuffle_epi8(a, _mm_setr_epi8(0, 1, 6, 7, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1)),
+            _mm_or_si128(
+                _mm_shuffle_epi8(b, _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 2, 3, 8, 9, 14, 15, -1, -1, -1, -1)),
+                _mm_shuffle_epi8(c, _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 4, 5, 10, 11))));
+        *green = _mm_or_si128(
+            _mm_shuffle_epi8(a, _mm_setr_epi8(2, 3, 8, 9, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1)),
+            _mm_or_si128(
+                _mm_shuffle_epi8(b, _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 4, 5, 10, 11, -1, -1, -1, -1, -1, -1)),
+                _mm_shuffle_epi8(c, _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 6, 7, 12, 13))));
+        *last = _mm_or_si128(
+            _mm_shuffle_epi8(a, _mm_setr_epi8(4, 5, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1)),
+            _mm_or_si128(
+                _mm_shuffle_epi8(b, _mm_setr_epi8(-1, -1, -1, -1, 0, 1, 6, 7, 12, 13, -1, -1, -1, -1, -1, -1)),
+                _mm_shuffle_epi8(c, _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, 3, 8, 9, 14, 15))));
+        *alpha = _mm_setzero_si128();
+    }
+}
+
 TOPOS_SIMD_TARGET
-void tc_cvt_rows_u8_avx2(const tc_cvt_simd_ctx* c, uint32_t y0, uint32_t y1,
+void tc_cvt_rows_avx2(const tc_cvt_simd_ctx* c, uint32_t y0, uint32_t y1,
                          tc_cvt_tail_fn tail, void* user)
 {
     const uint32_t w = c->width;
@@ -141,29 +186,46 @@ void tc_cvt_rows_u8_avx2(const tc_cvt_simd_ctx* c, uint32_t y0, uint32_t y1,
             ? c->a_out + (size_t)y * c->a_st : NULL;
 
         for (uint32_t x = 0u; x < vec_end; x += 8u) {
-            __m128i v0, v1;
-            if (nch == 4u) {
-                v0 = _mm_loadu_si128((const __m128i*)(row + x * 4u));
-                v1 = _mm_loadu_si128((const __m128i*)(row + x * 4u + 16u));
+            __m256 bf, gf, rf;
+            __m256i coverage = _mm256_setzero_si256();
+            if (c->smp == 2u) {
+                __m128i first, green, last, alpha;
+                unpack16(row + (size_t)x * nch * 2u, nch, &first, &green, &last, &alpha);
+                const __m256 f = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(first));
+                const __m256 l = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(last));
+                bf = c->bo == 0u ? f : l;
+                gf = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(green));
+                rf = c->ro == 0u ? f : l;
+                coverage = _mm256_cvtepu16_epi32(alpha);
             } else {
-                /* 24 字节 → 32 字节栈缓冲（pad 恒不被 shuffle 选中；
-                 * 严格行内读取，无越界） */
-                uint8_t buf[32];
-                memcpy(buf, row + x * 3u, 24u);
-                v0 = _mm_loadu_si128((const __m128i*)buf);
-                v1 = _mm_loadu_si128((const __m128i*)(buf + 16));
+                __m128i v0, v1;
+                if (nch == 4u) {
+                    v0 = _mm_loadu_si128((const __m128i*)(row + x * 4u));
+                    v1 = _mm_loadu_si128((const __m128i*)(row + x * 4u + 16u));
+                } else {
+                    /* 24 字节 → 32 字节栈缓冲（pad 恒不被 shuffle 选中；
+                     * 严格行内读取，无越界） */
+                    uint8_t buf[32] = {0};
+                    memcpy(buf, row + x * 3u, 24u);
+                    v0 = _mm_loadu_si128((const __m128i*)buf);
+                    v1 = _mm_loadu_si128((const __m128i*)(buf + 16));
+                }
+
+                __m128i B8 = nch == 4u ? extract4(v0, v1, c->bo)
+                                       : extract3(v0, v1, c->bo);
+                __m128i G8 = nch == 4u ? extract4(v0, v1, c->go)
+                                       : extract3(v0, v1, c->go);
+                __m128i R8 = nch == 4u ? extract4(v0, v1, c->ro)
+                                       : extract3(v0, v1, c->ro);
+
+                bf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(B8));
+                gf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(G8));
+                rf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(R8));
+
+                if (aout != NULL && !c->opaque && nch == 4u) {
+                    coverage = _mm256_cvtepu8_epi32(extract4(v0, v1, 3u));
+                }
             }
-
-            __m128i B8 = nch == 4u ? extract4(v0, v1, c->bo)
-                                   : extract3(v0, v1, c->bo);
-            __m128i G8 = nch == 4u ? extract4(v0, v1, c->go)
-                                   : extract3(v0, v1, c->go);
-            __m128i R8 = nch == 4u ? extract4(v0, v1, c->ro)
-                                   : extract3(v0, v1, c->ro);
-
-            const __m256 bf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(B8));
-            const __m256 gf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(G8));
-            const __m256 rf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(R8));
 
             /* 归一化除法（IEEE 正确舍入 = 标量除法逐位一致，禁乘倒数） */
             const __m256 rn = _mm256_div_ps(rf, nd);
@@ -207,9 +269,7 @@ void tc_cvt_rows_u8_avx2(const tc_cvt_simd_ctx* c, uint32_t y0, uint32_t y1,
                                      _mm_set1_epi16((short)(
                                          (uint16_t)(0xFFFFu << c->alpha_shift))));
                 } else {
-                    const __m128i A8 = extract4(v0, v1, 3u);
-                    const __m256 an = _mm256_div_ps(_mm256_cvtepi32_ps(
-                        _mm256_cvtepu8_epi32(A8)), nd);
+                    const __m256 an = _mm256_div_ps(_mm256_cvtepi32_ps(coverage), nd);
                     const __m256 aq = cvt_clampf(
                         _mm256_mul_ps(an, a_nmax), zero, a_nmax);
                     const __m256i ai = _mm256_slli_epi32(

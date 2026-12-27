@@ -37,6 +37,7 @@ typedef struct dec_alpha_pool {
 /* 颜色 slice DC 双行池（M10-1：每 worker 槽一对 prev/cur，64 字节对齐；
  * 容量为当前几何最大 plane_block_cols，几何增大时整体扩容）。 */
 typedef struct dec_dc_pool {
+    struct tc_rans_lut* rans_tables[TC_SLICE_MAX_THREADS];
     int32_t* prev[TC_SLICE_MAX_THREADS];
     int32_t* cur[TC_SLICE_MAX_THREADS];
     uint32_t slots;
@@ -56,6 +57,8 @@ typedef struct dec_scratch {
     dec_alpha_pool alpha;
     dec_dc_pool dc;
     dec_intra_pool intra;
+    uint16_t* band_words;
+    size_t band_capacity;
 } dec_scratch;
 
 /* RD1：统一请求解析后的内部执行计划。target_* 是最终输出几何；scaled=1
@@ -68,7 +71,7 @@ typedef struct tc_decode_plan {
     uint8_t scaled;
     uint8_t coefficient_limit;
     uint8_t drop_alpha;
-    uint8_t reserved[1];
+    uint8_t no_deblock;  /* 请求 NO_DEBLOCK：跳过输出去块（仅带特性位的流可见） */
 } tc_decode_plan;
 
 int32_t tc_decode_request_validate(const topos_decode_request* request);
@@ -105,7 +108,8 @@ int32_t tc_decode_slices_ex(const topos_packet_view* view,
                             dec_scratch* scratch,
                             topos_frame_output* out_info,
                             uint32_t nw_override,
-                            uint8_t skip_alpha);
+                            uint8_t skip_alpha,
+                            uint8_t no_deblock);
 
 int32_t tc_decode_slices_scaled(const topos_packet_view* view,
                                 uint16_t* const planes_out[TC_FRAME_MAX_PLANES],
@@ -133,7 +137,8 @@ int32_t tc_decode_slices_scaled_limit_ex(
                                       uint32_t nw_override,
                                       uint32_t target_width, uint32_t target_height,
                                       uint8_t coefficient_limit,
-                                      uint8_t skip_alpha);
+                                      uint8_t skip_alpha,
+                                      uint8_t no_deblock);
 
 /* ---- 阶段4：跨帧单批切片队列核心（tc_frame_decode_batch /
  * tc_decoder_decode_batch 共用）----
@@ -143,7 +148,29 @@ int32_t tc_decode_slices_scaled_limit_ex(
  * 全部切片任务进同一线程池批次（一次唤醒/汇合消化 N 帧）；任务总数
  * ≤ TC_MAX_SLICES 走栈（单帧路径稳态零分配不变），超限走堆，堆失败逐帧
  * 回退。批内 slice 输出内存互不相交 → 执行顺序不影响确定性输出（§11.1）。 */
+/* Called once per reconstructed stripe, before its worker reuses the buffer.
+ * Color arrives as codes, alpha as validated binary16 coverage. */
+typedef struct tc_linear_preview {
+    uint32_t factor;
+    const float* color;
+    const float* coverage;
+    unsigned premult;
+    void (*reduce)(const struct tc_linear_preview*, const uint16_t* color, const uint16_t* alpha,
+                   uint32_t width, uint32_t rows, uint16_t* dst, size_t stride);
+} tc_linear_preview;
+
+/* For already validated linear GBR image packets only. The same decoder
+ * remains usable for raw codes on the next call, with no sticky state. */
+int32_t tc_decoder_decode_mapped(tc_decoder* dec, const uint8_t* packet, size_t size,
+                                 const topos_plane_view out[TC_FRAME_MAX_PLANES],
+                                 topos_frame_output* info, const uint16_t* lut);
+int32_t tc_decoder_decode_mapped_ex(tc_decoder* dec, const uint8_t* packet, size_t size,
+                                 const topos_plane_view out[TC_FRAME_MAX_PLANES],
+                                 topos_frame_output* info, const uint16_t* lut,
+                                 const tc_linear_preview* preview);
+
 typedef struct dec_frame_req {
+    const uint16_t* output_lut;
     topos_packet_view* view; /* 调用方持有（批量入口为堆数组元素） */
     uint16_t* planes[TC_FRAME_MAX_PLANES];
     size_t strides[TC_FRAME_MAX_PLANES];
@@ -156,7 +183,7 @@ typedef struct dec_frame_req {
     uint8_t scaled;
     uint8_t coefficient_limit; /* 扫描序保留上限；63 = 完整系数 */
     uint8_t skip_alpha;        /* 请求 DROP_ALPHA 时不构建 plane 3 任务 */
-    uint8_t reserved_scaled[1];
+    uint8_t no_deblock;        /* 请求 NO_DEBLOCK 时跳过输出去块滤波 */
     const tc_qmatrix_set* qms; /* prep 填充 */
     int32_t rc;
 } dec_frame_req;
@@ -166,6 +193,7 @@ typedef struct dec_frame_req {
 #define TC_BATCH_MAX_FRAMES 65536u
 
 int32_t tc_decode_frames(dec_frame_req* reqs, uint32_t nframes);
+int32_t tc_decode_linear_bands(dec_frame_req* req, const tc_linear_preview* preview);
 
 /* RD2 internal reference writer: use existing DCT/quant/token work to emit a
  * V7-A directory packet.  This is not part of the public capability query or

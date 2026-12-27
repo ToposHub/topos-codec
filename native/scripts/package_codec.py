@@ -42,7 +42,7 @@ def _sha256(path: Path) -> str:
 
 def _git_commit() -> str:
     try:
-        out = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+        out = subprocess.run(["git", "-C", str(ROOT), "describe", "--always", "--dirty", "--exclude", "*"],
                              capture_output=True, text=True, timeout=10)
         return out.stdout.strip() if out.returncode == 0 else "unknown"
     except Exception:
@@ -130,6 +130,7 @@ def stage(lib: Path, dist: Path, import_lib: Path | None = None) -> list[Path]:
         (CODEC / "LICENSE", dist),
         (CODEC / "NOTICE.txt", dist),
         (CODEC / "docs" / "bitstream_spec_v1.md", dist / "docs"),
+        (CODEC / "docs" / "bitstream_spec_v7r2_ctx.md", dist / "docs"),
         (CODEC / "docs" / "bitstream_spec_v7r3_microgop.md", dist / "docs"),
         (CODEC / "docs" / "container_spec_v1.md", dist / "docs"),
         (CODEC / "docs" / "capability_manifest.json", dist / "docs"),

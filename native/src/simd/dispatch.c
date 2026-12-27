@@ -11,9 +11,9 @@
 
 /* ---- 后端注册（transform_avx2.c / transform_neon.c 编译期按架构提供） ---- */
 
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__AVX2__)
+#if defined(__x86_64__) || defined(_M_X64)
 /* target-attribute（gcc/clang）或整 TU /arch:AVX2（MSVC）编译的 AVX2 内核；
- * 运行时由 cpuid 判定是否调用（无 AVX2 CPU 不受影响） */
+ * 运行时由 cpuid 判定是否调用。调用方 TU 自带 AVX2 时也需要注册内核。 */
 void tc_transform_forward_8x8_avx2(const int16_t x[64], int32_t F[64]);
 void tc_transform_inverse_8x8_avx2(const int32_t coef[64], int32_t xhat[64]);
 void tc_transform_inverse_8x8_samples_avx2(const int32_t coef[64], const uint8_t* xs,
@@ -30,6 +30,25 @@ void tc_dequant_inverse_samples_half_avx2_limited(const struct tc_quant_ctx* ctx
                                                   uint8_t max_scan_pos, int32_t* out);
 void tc_dequant_inverse_8x8_avx2(const struct tc_quant_ctx* ctx, const int32_t q[64],
                                  int32_t xhat[64], uint32_t ac_rowmask);
+void tc_inverse_store10_avx2(const struct tc_quant_ctx* ctx, const int32_t q[64],
+                             uint32_t ac_rowmask, uint16_t* dst, size_t stride);
+void tc_inverse_store10_flat_avx2(const struct tc_quant_ctx* ctx, const int32_t q[64],
+                                  uint32_t ac_rowmask, uint16_t* dst, size_t stride);
+void tc_inverse_store12_avx2(const struct tc_quant_ctx* ctx, const int32_t q[64],
+                             uint32_t ac_rowmask, uint16_t* dst, size_t stride);
+void tc_inverse_store12_flat_avx2(const struct tc_quant_ctx* ctx, const int32_t q[64],
+                                  uint32_t ac_rowmask, uint16_t* dst, size_t stride);
+void tc_half_store_avx2(const struct tc_quant_ctx* ctx, const int32_t q[64],
+                        uint16_t* dst, size_t stride, int32_t mid);
+void tc_half_full_store_avx2(const struct tc_quant_ctx* ctx, const int32_t q[64],
+                             uint16_t* dst, size_t stride, int32_t mid);
+void tc_quarter_store_avx2(const struct tc_quant_ctx* ctx, const int32_t q[64],
+                           uint16_t* dst, size_t stride, int32_t mid);
+void tc_dequant_inverse_5_16_avx2(const struct tc_quant_ctx* ctx, const int32_t q[64],
+                                  uint32_t phase, int32_t out[12]);
+void tc_single_ac_store_avx2(const struct tc_quant_ctx* ctx, int32_t dc,
+                             uint32_t natural, int32_t ac, uint16_t* dst,
+                             size_t stride, int32_t mid, uint16_t max);
 /* M10-2C：四块 SoA 批量内核（qsoa[64][4] 为 int32 值符号扩展入 i64 lane） */
 void tc_dequant_inverse_8x8x4_avx2(const struct tc_quant_ctx* ctx, const int64_t* qsoa,
                                    int32_t* xh4, uint32_t rm_union);
@@ -101,6 +120,7 @@ static void (* volatile s_quant_zz)(const struct tc_quant_ctx*, const int32_t*,
                                     int32_t*, uint64_t*) = NULL;
 static atomic_int s_mode = TC_SIMD_AUTO; /* dev 强制模式 */
 static atomic_int s_init_state = 0;
+static atomic_int s_avx2_enabled;
 static const char* s_backend = "scalar";
 
 int tc_simd_have_avx2(void)
@@ -135,6 +155,7 @@ static void simd_select(int mode)
     void (*dinv)(const struct tc_quant_ctx*, const int32_t*, int32_t*, uint32_t) = NULL;
     void (*qzz)(const struct tc_quant_ctx*, const int32_t*, int32_t*, uint64_t*) = NULL;
     const char* name = "scalar";
+    int avx2_enabled = 0;
 
     uint32_t flags = tc_internal_cpu_flags();
 #if TOPOS_HAVE_AVX2_KERNEL
@@ -149,6 +170,7 @@ static void simd_select(int mode)
         dinv = &tc_dequant_inverse_8x8_avx2;  /* 解码深化：融合反量化+逆变换 */
         qzz = &tc_quant_block_zigzag_avx2;    /* M10-6.3B：gather 型量化 */
         name = "avx2";
+        avx2_enabled = 1;
     }
 #endif
 #if TOPOS_HAVE_NEON_KERNEL
@@ -184,6 +206,7 @@ static void simd_select(int mode)
     s_dequant_inverse = dinv;
     s_quant_zz = qzz;
     s_backend = name;
+    atomic_store_explicit(&s_avx2_enabled, avx2_enabled, memory_order_relaxed);
     atomic_store(&s_init_state, 2);
 }
 
@@ -214,6 +237,12 @@ const char* tc_dev_simd_backend(void)
 {
     simd_ensure();
     return s_backend;
+}
+
+int tc_simd_avx2_enabled(void)
+{
+    simd_ensure();
+    return atomic_load_explicit(&s_avx2_enabled, memory_order_relaxed);
 }
 
 void tc_simd_forward_8x8(const int16_t x[64], int32_t F[64])
@@ -368,6 +397,60 @@ tc_dequant_inverse_fn tc_simd_resolve_dequant_inverse(uint8_t wide)
     return &dequant_inverse_compose;
 }
 
+tc_inverse_store_fn tc_simd_resolve_inverse_store(tc_dequant_inverse_fn inverse,
+                                                  const struct tc_quant_ctx* ctx,
+                                                  uint8_t depth)
+{
+#if TOPOS_HAVE_AVX2_KERNEL
+    if (inverse == tc_dequant_inverse_8x8_avx2 && (depth == 10u || depth == 12u)) {
+        const tc_inverse_store_fn generic = depth == 10u ? tc_inverse_store10_avx2
+                                                        : tc_inverse_store12_avx2;
+        if (ctx == NULL || ctx->Q[0] == 0u || ctx->Q[0] > 16384u) { return generic; }
+        for (int i = 1; i < 64; ++i) {
+            if (ctx->Q[i] != ctx->Q[0]) { return generic; }
+        }
+        return depth == 10u ? tc_inverse_store10_flat_avx2 : tc_inverse_store12_flat_avx2;
+    }
+#endif
+    (void)inverse;
+    (void)ctx;
+    (void)depth;
+    return NULL;
+}
+
+tc_reduced_store_fn tc_simd_resolve_reduced_store(tc_dequant_inverse_fn inverse,
+                                                  uint8_t limit)
+{
+#if TOPOS_HAVE_AVX2_KERNEL
+    if (inverse == tc_dequant_inverse_8x8_avx2) {
+        if (limit == 24u) { return tc_half_store_avx2; }
+        if (limit == 63u) { return tc_half_full_store_avx2; }
+        if (limit == 10u) { return tc_quarter_store_avx2; }
+    }
+#endif
+    (void)inverse;
+    (void)limit;
+    return NULL;
+}
+
+tc_single_ac_store_fn tc_simd_resolve_single_ac_store(tc_dequant_inverse_fn inverse)
+{
+#if TOPOS_HAVE_AVX2_KERNEL
+    if (inverse == tc_dequant_inverse_8x8_avx2) { return tc_single_ac_store_avx2; }
+#endif
+    (void)inverse;
+    return NULL;
+}
+
+tc_dequant_inverse_5_16_fn tc_simd_resolve_dequant_inverse_5_16(tc_dequant_inverse_fn inverse)
+{
+#if TOPOS_HAVE_AVX2_KERNEL
+    if (inverse == tc_dequant_inverse_8x8_avx2) { return tc_dequant_inverse_5_16_avx2; }
+#endif
+    (void)inverse;
+    return NULL;
+}
+
 /* M10-6.3B：scalar 回退——量化同源（tc_quant_block_zigzag），掩码顺序推导 */
 static void quant_zz_scalar(const struct tc_quant_ctx* ctx, const int32_t F[64],
                             int32_t q_out[64], uint64_t* nz_zz)
@@ -382,7 +465,7 @@ static void quant_zz_scalar(const struct tc_quant_ctx* ctx, const int32_t F[64],
 
 tc_quant_zz_fn tc_simd_resolve_quant_zz(uint8_t wide)
 {
-    if (wide != 0u) { return &quant_zz_scalar; } /* exact_div 真除法路，SIMD 域外 */
+    if (wide != 0u) { return &quant_zz_scalar; } /* Narrow SIMD uses a fixed clamp. */
     simd_ensure();
 #if TOPOS_HAVE_AVX2_KERNEL
     if (s_quant_zz != NULL) {
@@ -456,7 +539,6 @@ static void quant_nat_scalar(const struct tc_quant_ctx* ctx, const int32_t F[64]
 
 tc_quant_nat_fn tc_simd_resolve_quant_nat(uint8_t wide)
 {
-    if (wide != 0u) { return &quant_nat_scalar; } /* exact_div 真除法路，SIMD 域外 */
     simd_ensure();
 #if TOPOS_HAVE_AVX2_KERNEL
     if (s_quant_zz != NULL) {
@@ -464,9 +546,11 @@ tc_quant_nat_fn tc_simd_resolve_quant_nat(uint8_t wide)
     }
 #endif
 #if TOPOS_HAVE_NEON_KERNEL
-    if (s_quant_zz != NULL) { /* NEON 后端可用性同量化内核（同一选择分支） */
+    if (wide == 0u && s_quant_zz != NULL) { /* NEON uses the narrow clamp. */
         return &tc_quant_block_nat_neon;
     }
+#else
+    (void)wide;
 #endif
     return &quant_nat_scalar;
 }

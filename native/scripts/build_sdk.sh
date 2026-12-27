@@ -2,8 +2,8 @@
 # 构建并打包 libtopos_codec SDK（阶段 10 分发）。
 #
 # 用法：
-#   bash native/topos_codec/scripts/build_sdk.sh              # 完整打包 → dist/
-#   bash native/topos_codec/scripts/build_sdk.sh --smoke      # 快速自检（示例 roundtrip，供门禁）
+#   bash native/scripts/build_sdk.sh              # 完整打包 → dist/
+#   bash native/scripts/build_sdk.sh --smoke      # 快速自检（示例 roundtrip，供门禁）
 #
 # macOS：默认 universal（x86_64+arm64，CMAKE_OSX_ARCHITECTURES）；
 #   缺 arm64 SDK 时自动回退单架构并警告。
@@ -22,7 +22,7 @@ fi
 SMOKE=0
 [ "${1:-}" = "--smoke" ] && SMOKE=1
 
-GIT_COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+GIT_COMMIT="$(git -C "$ROOT" describe --always --dirty --exclude "*" 2>/dev/null || echo unknown)"
 VERSION="$(awk '/TOPOS_CODEC_VERSION_MAJOR/{maj=$3} /TOPOS_CODEC_VERSION_MINOR/{min=$3} /TOPOS_CODEC_VERSION_PATCH/{pat=$3} END{printf "%s.%s.%s", maj, min, pat}' "$HERE/include/topos_codec_version.h")"
 SDK_NAME="topos-codec-sdk-${VERSION}+${GIT_COMMIT}"
 

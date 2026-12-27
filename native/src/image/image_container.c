@@ -349,9 +349,13 @@ int32_t tci_idsc_validate(const topos_image_idsc* s)
         tc_set_error(TC_ERR_INVALID_ARGUMENT, "idsc validate: null");
         return TC_ERR_INVALID_ARGUMENT;
     }
-    if (s->flags & ~TC_IMG_IDSC_FLAG_ORIENTATION_NORMALIZED) {
+    if (s->flags & ~(TC_IMG_IDSC_FLAG_ORIENTATION_NORMALIZED | TC_IMG_IDSC_FLAG_FLOAT_HIGHLIGHTS)) {
         tc_set_error(TC_IMG_ERR_BAD_DIRECTORY, "IDSC flags undefined bits");
         return TC_IMG_ERR_BAD_DIRECTORY;
+    }
+    if ((s->flags & TC_IMG_IDSC_FLAG_FLOAT_HIGHLIGHTS) && s->sample_kind != TC_IMG_SAMPLE_KIND_FLOAT) {
+        tc_set_error(TC_IMG_ERR_CHUNK_CONFLICT, "IDSC highlight curve requires FLOAT");
+        return TC_IMG_ERR_CHUNK_CONFLICT;
     }
     if (s->display_x_max < s->display_x_min || s->display_y_max < s->display_y_min) {
         tc_set_error(TC_IMG_ERR_BAD_DIRECTORY, "IDSC display window inverted");
@@ -393,9 +397,9 @@ int32_t tci_idsc_validate(const topos_image_idsc* s)
         return TC_IMG_ERR_BAD_DIRECTORY;
     }
     if (s->sample_kind != TC_IMG_SAMPLE_KIND_UINT &&
-        s->sample_kind != TC_IMG_SAMPLE_KIND_HALF) {
-        /* 2（FLOAT）等仍 reserved——旧值 1 于 2026-09-19 激活为 HALF */
-        tc_set_error(TC_ERR_UNSUPPORTED_VERSION, "IDSC sample_kind=%u reserved (UINT/HALF only)",
+        s->sample_kind != TC_IMG_SAMPLE_KIND_HALF &&
+        s->sample_kind != TC_IMG_SAMPLE_KIND_FLOAT) {
+        tc_set_error(TC_ERR_UNSUPPORTED_VERSION, "IDSC sample_kind=%u reserved",
                      (unsigned)s->sample_kind);
         return TC_ERR_UNSUPPORTED_VERSION;
     }
@@ -490,10 +494,30 @@ int32_t tci_idsc_validate(const topos_image_idsc* s)
                      (unsigned)s->payload_major);
         return TC_ERR_UNSUPPORTED_VERSION;
     }
-    if (s->image_profile > TC_IMG_PROFILE_HALF_FLOAT) {
+    if (s->image_profile > TC_IMG_PROFILE_FLOAT) {
         tc_set_error(TC_ERR_UNSUPPORTED_PROFILE, "IDSC image_profile=%u reserved in v1",
                      (unsigned)s->image_profile);
         return TC_ERR_UNSUPPORTED_PROFILE;
+    }
+    /* The same TPIC header can also carry ordinary integer GBR. The IDSC
+     * profile and sample kind must agree in both directions. */
+    if (s->sample_kind == TC_IMG_SAMPLE_KIND_FLOAT || s->image_profile == TC_IMG_PROFILE_FLOAT) {
+        if (s->sample_kind != TC_IMG_SAMPLE_KIND_FLOAT || s->image_profile != TC_IMG_PROFILE_FLOAT ||
+            s->channel_model != TC_IMG_CHANNEL_MODEL_RGB || s->subsampling != 0u ||
+            /* Common IDSC checks above tie mode 1 to four channels, 16-bit
+             * lossless alpha and an explicit straight/premult association. */
+            s->alpha_mode == 2u ||
+            s->codec_profile != 5u || s->pixel_format != 2u ||
+            (s->valid_bit_depth != 10u && s->valid_bit_depth != 12u) ||
+            s->container_bit_depth != s->valid_bit_depth ||
+            (s->color_primaries != 1u && s->color_primaries != 9u && s->color_primaries != 12u) ||
+            s->color_transfer != 8u || s->color_matrix != 0u ||
+            s->color_range != 1u || s->chroma_siting != 0u) {
+            tc_set_error(TC_IMG_ERR_CHUNK_CONFLICT,
+                         "IDSC FLOAT requires profile 5, full-range linear GBR10/12, "
+                         "primaries 1/9/12 and optional lossless binary16 alpha");
+            return TC_IMG_ERR_CHUNK_CONFLICT;
+        }
     }
     /* HALF 样本域交叉规则（spec §15，2026-09-19）：
      *  - 只随 GBR 4:4:4（channel_model=RGB、无子采样）出现；
@@ -651,6 +675,11 @@ int32_t tci_idsc_crosscheck(const topos_image_idsc* s, const topos_frame_header*
         tc_set_error(TC_ERR_INVALID_ARGUMENT, "idsc crosscheck: null arg");
         return TC_ERR_INVALID_ARGUMENT;
     }
+    /* A TPIM has no reference picture, even when the source MOV has one. */
+    if (fh->frame_type != 0u || fh->ref_distance != 0u) {
+        tc_set_error(TC_IMG_ERR_CHUNK_CONFLICT, "PIXL requires an independent frame");
+        return TC_IMG_ERR_CHUNK_CONFLICT;
+    }
     /* 1. data window == inner visible 尺寸 */
     const int64_t dw = (int64_t)s->data_x_max - (int64_t)s->data_x_min + 1;
     const int64_t dh = (int64_t)s->data_y_max - (int64_t)s->data_y_min + 1;
@@ -710,6 +739,10 @@ int32_t tci_idsc_crosscheck(const topos_image_idsc* s, const topos_frame_header*
                         (fh->bit_depth == 12u || fh->bit_depth == 16u) &&
                         fh->profile == 7u);
             break;
+        case TC_IMG_PROFILE_FLOAT:
+            combo_ok = (s->sample_kind == TC_IMG_SAMPLE_KIND_FLOAT && fh->pixel_format == 2u &&
+                        fh->profile == 5u && (fh->bit_depth == 10u || fh->bit_depth == 12u));
+            break;
         case TC_IMG_PROFILE_HALF_FLOAT:
             /* HALF（spec §15，2026-09-19）：GBR 4:4:4 float16 = pf2 + bd16 +
              * codec profile 5 + sample_kind=HALF。码流本身是合法 bd16 GBR
@@ -736,7 +769,9 @@ int32_t tci_idsc_crosscheck(const topos_image_idsc* s, const topos_frame_header*
         return TC_IMG_ERR_CHUNK_CONFLICT;
     }
     const uint32_t premul = (fh->flags & 1u) ? TC_IMG_ALPHA_PREMULT : TC_IMG_ALPHA_STRAIGHT;
-    if (s->alpha_presence != TC_IMG_ALPHA_ABSENT && s->alpha_presence != premul) {
+    if ((s->alpha_presence != TC_IMG_ALPHA_ABSENT && s->alpha_presence != premul) ||
+        (s->sample_kind == TC_IMG_SAMPLE_KIND_FLOAT && s->alpha_presence == TC_IMG_ALPHA_ABSENT &&
+         premul == TC_IMG_ALPHA_PREMULT)) {
         tc_set_error(TC_IMG_ERR_CHUNK_CONFLICT, "alpha association != IDSC");
         return TC_IMG_ERR_CHUNK_CONFLICT;
     }

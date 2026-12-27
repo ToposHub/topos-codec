@@ -21,15 +21,19 @@
  * 的 /arch:AVX2 整体编译替代（CMake per-source 属性，见 CMakeLists） */
 #if defined(_MSC_VER)
 #define TOPOS_SIMD_TARGET
+#define TOPOS_SIMD_INLINE __forceinline
 #define TOPOS_ALIGNED32 __declspec(align(32))
 #else
 #define TOPOS_SIMD_TARGET __attribute__((target("avx2")))
+#define TOPOS_SIMD_INLINE inline __attribute__((always_inline))
 #define TOPOS_ALIGNED32 __attribute__((aligned(32)))
 #endif
 
 #include <immintrin.h>
 #include <stdatomic.h>
+#include <string.h>
 
+#include "../common/checked.h"
 #include "../entropy/scan.h"
 #include "../transform/quant.h"
 #include "../transform/transform.h"
@@ -47,13 +51,20 @@ static TOPOS_ALIGNED32 int32_t kZzIdx32[64];
 /* M4 逆变换：kWMb[u][v][i] = W[u][v]·M[v][i]（i = x0..3，64-bit lane 低 32 位
  * 承载 int32 值；|W·M| ≤ 10228·13 < 2^18）。 */
 static int64_t kWMb[8][8][4];
+/* A pair of frequency rows per YMM register. Each 128-bit half holds
+ * four horizontal weights, stored as (remainder, quotient) in base 5. */
+static TOPOS_ALIGNED32 int16_t kWM5[4][8][16];
 /* Reduced preview basis: W[u][v]·M[v][x]·M[u][y]，按自然序系数和
  * 块内样本位置 y*8+x 索引，避免采样热循环重复计算固定权重。 */
 static int64_t kSampleWeights[64][64];
 /* Exact-half preview basis, indexed by natural coefficient then row-major
  * output position.  The output coordinates are fixed at 0,2,4,6 on both
  * axes, so the hot loop needs no coordinate packing or indirect sample lookup. */
-static int64_t kHalfSampleWeights[64][16];
+static TOPOS_ALIGNED32 int64_t kHalfSampleWeights[64][16];
+static TOPOS_ALIGNED32 int64_t kQuarterSampleWeights[64][4];
+static uint64_t kHalfScanMask, kQuarterScanMask;
+/* 5/16 phase grids (9, 6, 6, 4 samples), padded to SIMD groups of four. */
+static TOPOS_ALIGNED32 int64_t kFiveSixteenthsWeights[4][64][12];
 static atomic_int s_tables_state; /* 0 未生成 / 1 生成中 / 2 就绪（与 crc32 同模式） */
 
 static void transform_avx2_tables_fill(void)
@@ -65,6 +76,10 @@ static void transform_avx2_tables_fill(void)
         }
     }
     for (int i = 0; i < 64; ++i) { kZzIdx32[i] = (int32_t)kTcZigzag[i]; }
+    for (unsigned i = 0; i <= 24u; ++i) {
+        kHalfScanMask |= UINT64_C(1) << kTcZigzag[i];
+        if (i <= 10u) { kQuarterScanMask |= UINT64_C(1) << kTcZigzag[i]; }
+    }
     for (int v = 0; v < 8; ++v) {
         for (int p = 0; p < 4; ++p) {
             const uint32_t lo = (uint16_t)kTransformM[v * 8 + 2 * p];
@@ -77,6 +92,10 @@ static void transform_avx2_tables_fill(void)
             for (int i = 0; i < 4; ++i) {
                 kWMb[u][v][i] = (int64_t)kTransformW[u * 8 + v]
                                 * (int64_t)kTransformM[v * 8 + i];
+                const int lane = 8 * (u & 1) + 2 * i;
+                const int32_t weight = (int32_t)kWMb[u][v][i];
+                kWM5[u / 2][v][lane] = (int16_t)(weight % 5);
+                kWM5[u / 2][v][lane + 1] = (int16_t)(weight / 5);
             }
         }
     }
@@ -95,6 +114,21 @@ static void transform_avx2_tables_fill(void)
             for (int x = 0; x < 4; ++x) {
                 kHalfSampleWeights[natural][y * 4 + x] =
                     kSampleWeights[natural][(y * 2) * 8 + (x * 2)];
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            kQuarterSampleWeights[natural][i] =
+                kSampleWeights[natural][(i / 2) * 32 + (i % 2) * 4];
+        }
+        for (uint32_t phase = 0u; phase < 4u; ++phase) {
+            const uint32_t px = phase & 1u;
+            const uint32_t py = phase >> 1u;
+            const uint32_t nx = 3u - px;
+            for (uint32_t y = 0u; y < 3u - py; ++y) {
+                for (uint32_t x = 0u; x < nx; ++x) {
+                    kFiveSixteenthsWeights[phase][natural][y * nx + x] =
+                        kSampleWeights[natural][(3u * y + py) * 8u + 3u * x + px];
+                }
             }
         }
     }
@@ -216,14 +250,33 @@ static void forward_core_avx2(const __m128i r[8], int32_t F[64])
     a[6] = _mm256_permute2x128_si256(g2, g6, 0x31);
     a[7] = _mm256_permute2x128_si256(g3, g7, 0x31);
 
-    /* pass2 对称性：S/D 预合并（乘法 64→32）*/
+    /* Pair rows by symmetry. The even rows of the frozen matrix share two
+     * more sums and two differences, reducing their 16 products to six. */
     __m256i sd[2][4];
     for (int y = 0; y < 4; ++y) {
         sd[0][y] = _mm256_add_epi32(a[y], a[7 - y]); /* 偶 u：A[y]+εA[7−y], ε=+1 */
         sd[1][y] = _mm256_sub_epi32(a[y], a[7 - y]); /* 奇 u：ε=−1 */
     }
-    for (int u = 0; u < 8; ++u) {
-        const __m256i* s = sd[u & 1];
+    const __m256i sum03 = _mm256_add_epi32(sd[0][0], sd[0][3]);
+    const __m256i sum12 = _mm256_add_epi32(sd[0][1], sd[0][2]);
+    const __m256i diff03 = _mm256_sub_epi32(sd[0][0], sd[0][3]);
+    const __m256i diff12 = _mm256_sub_epi32(sd[0][1], sd[0][2]);
+    const __m256i f0 = _mm256_mullo_epi32(_mm256_set1_epi32(kTransformM[0]),
+                                        _mm256_add_epi32(sum03, sum12));
+    const __m256i f4 = _mm256_mullo_epi32(_mm256_set1_epi32(kTransformM[4 * 8]),
+                                        _mm256_sub_epi32(sum03, sum12));
+    const __m256i f2 = _mm256_add_epi32(
+        _mm256_mullo_epi32(_mm256_set1_epi32(kTransformM[2 * 8]), diff03),
+        _mm256_mullo_epi32(_mm256_set1_epi32(kTransformM[2 * 8 + 1]), diff12));
+    const __m256i f6 = _mm256_add_epi32(
+        _mm256_mullo_epi32(_mm256_set1_epi32(kTransformM[6 * 8]), diff03),
+        _mm256_mullo_epi32(_mm256_set1_epi32(kTransformM[6 * 8 + 1]), diff12));
+    _mm256_storeu_si256((__m256i*)(F + 0 * 8), f0);
+    _mm256_storeu_si256((__m256i*)(F + 2 * 8), f2);
+    _mm256_storeu_si256((__m256i*)(F + 4 * 8), f4);
+    _mm256_storeu_si256((__m256i*)(F + 6 * 8), f6);
+    for (int u = 1; u < 8; u += 2) {
+        const __m256i* s = sd[1];
         __m256i acc = _mm256_mullo_epi32(
             _mm256_set1_epi32(kM32[u][0]), s[0]);
         acc = _mm256_add_epi32(
@@ -443,14 +496,15 @@ static void tc_transform_inverse_8x8_samples_avx2_impl(
         __m256i acc = _mm256_setzero_si256();
         for (uint32_t scan_pos = 0u; scan_pos <= limit; ++scan_pos) {
             const uint32_t natural = kTcZigzag[scan_pos];
+            int32_t coeff = coef[natural];
+            if (coeff == 0) { continue; }
+            /* 批 4：宽钳位（bd≥13 合法域；i64 累加 |acc| ≤ 64·2^30·2^20.7 < 2^57） */
+            if (coeff > TC_TRANSFORM_MAX_ABS_F_WIDE) { coeff = TC_TRANSFORM_MAX_ABS_F_WIDE; }
+            else if (coeff < -TC_TRANSFORM_MAX_ABS_F_WIDE) { coeff = -TC_TRANSFORM_MAX_ABS_F_WIDE; }
             const int64_t* basis = kSampleWeights[natural];
             const __m256i vw = _mm256_set_epi64x(
                 basis[sample_pos[3]], basis[sample_pos[2]],
                 basis[sample_pos[1]], basis[sample_pos[0]]);
-            int32_t coeff = coef[natural];
-            /* 批 4：宽钳位（bd≥13 合法域；i64 累加 |acc| ≤ 64·2^30·2^20.7 < 2^57） */
-            if (coeff > TC_TRANSFORM_MAX_ABS_F_WIDE) { coeff = TC_TRANSFORM_MAX_ABS_F_WIDE; }
-            else if (coeff < -TC_TRANSFORM_MAX_ABS_F_WIDE) { coeff = -TC_TRANSFORM_MAX_ABS_F_WIDE; }
             acc = _mm256_add_epi64(
                 acc, _mm256_mul_epi32(_mm256_set1_epi64x((int64_t)coeff), vw));
         }
@@ -519,9 +573,135 @@ void tc_transform_inverse_8x8_samples_half_avx2_limited(const int32_t coef[64],
     }
 }
 
-/* Exact-half fused dequant + inverse preview.  The arithmetic intentionally
- * matches tc_dequant_inverse_samples_limited followed by the half sample
- * kernel; the only removed work is the temporary Fp[64] materialization. */
+static inline TOPOS_SIMD_TARGET __m128i inverse_round_rows(__m256i sum)
+{
+    /* The high dword of sum + 2^31 - (sum < 0) rounds ties away from zero. */
+    const __m256i rounded = _mm256_add_epi64(
+        _mm256_add_epi64(sum, _mm256_set1_epi64x((int64_t)1 << 31)),
+        _mm256_cmpgt_epi64(_mm256_setzero_si256(), sum));
+    const __m256i order = _mm256_setr_epi32(1, 3, 5, 7, 1, 3, 5, 7);
+    return _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(rounded, order));
+}
+
+/* No intermediate rounding. With up to 64 coefficients, |F| <= 2^25 and
+ * |basis| < 2^21, the natural-order sums stay strictly within i64. */
+static TOPOS_SIMD_INLINE TOPOS_SIMD_TARGET void reduced_store(
+    const tc_quant_ctx* ctx, const int32_t q[64], uint16_t* dst, size_t stride,
+    int32_t mid, unsigned limit)
+{
+    const int half = limit != 10u;
+    const __m256i zero = _mm256_setzero_si256();
+    /* Highest natural index in scans 0..10 and 0..24 is 32 and 48,
+     * respectively. Compare whole rows, then mask the unused positions. */
+    const unsigned rows = limit == 63u ? 8u : (half ? 7u : 5u);
+    uint64_t mask = 0u;
+    for (unsigned base = 0; base < rows * 8u; base += 8u) {
+        const __m256i levels = _mm256_loadu_si256((const __m256i*)(q + base));
+        const unsigned empty = (unsigned)_mm256_movemask_ps(
+            _mm256_castsi256_ps(_mm256_cmpeq_epi32(levels, zero)));
+        mask |= (uint64_t)(empty ^ 255u) << base;
+    }
+    if (limit != 63u) { mask &= half ? kHalfScanMask : kQuarterScanMask; }
+    __m256i s0 = zero, s1 = zero, s2 = zero, s3 = zero;
+    while (mask) {
+        const unsigned i = tc_ctz64(mask);
+        mask &= mask - 1u;
+        int64_t v = (int64_t)q[i] * ctx->Q[i];
+        if (v > TC_TRANSFORM_MAX_ABS_F) { v = TC_TRANSFORM_MAX_ABS_F; }
+        if (v < -TC_TRANSFORM_MAX_ABS_F) { v = -TC_TRANSFORM_MAX_ABS_F; }
+        const __m256i level = _mm256_set1_epi64x(v);
+        const __m256i* basis = (const __m256i*)(half ? kHalfSampleWeights[i] : kQuarterSampleWeights[i]);
+        s0 = _mm256_add_epi64(s0, _mm256_mul_epi32(level, _mm256_load_si256(basis)));
+        if (half) {
+            s1 = _mm256_add_epi64(s1, _mm256_mul_epi32(level, _mm256_load_si256(basis + 1)));
+            s2 = _mm256_add_epi64(s2, _mm256_mul_epi32(level, _mm256_load_si256(basis + 2)));
+            s3 = _mm256_add_epi64(s3, _mm256_mul_epi32(level, _mm256_load_si256(basis + 3)));
+        }
+    }
+    const __m128i bias = _mm_set1_epi32(mid);
+    const __m128i max = _mm_set1_epi16((int16_t)(mid * 2 - 1));
+    const __m128i row0 = _mm_add_epi32(bias, inverse_round_rows(s0));
+    if (half) {
+        const __m128i row1 = _mm_add_epi32(bias, inverse_round_rows(s1));
+        const __m128i row2 = _mm_add_epi32(bias, inverse_round_rows(s2));
+        const __m128i row3 = _mm_add_epi32(bias, inverse_round_rows(s3));
+        const __m128i a = _mm_min_epu16(_mm_packus_epi32(row0, row1), max);
+        const __m128i b = _mm_min_epu16(_mm_packus_epi32(row2, row3), max);
+        _mm_storel_epi64((__m128i*)dst, a);
+        _mm_storel_epi64((__m128i*)(dst + stride), _mm_srli_si128(a, 8));
+        _mm_storel_epi64((__m128i*)(dst + 2 * stride), b);
+        _mm_storel_epi64((__m128i*)(dst + 3 * stride), _mm_srli_si128(b, 8));
+    } else {
+        const __m128i a = _mm_min_epu16(_mm_packus_epi32(row0, row0), max);
+        const int lo = _mm_cvtsi128_si32(a), hi = _mm_extract_epi32(a, 1);
+        memcpy(dst, &lo, sizeof(lo));
+        memcpy(dst + stride, &hi, sizeof(hi));
+    }
+}
+
+TOPOS_SIMD_TARGET
+void tc_half_store_avx2(const tc_quant_ctx* ctx, const int32_t q[64],
+                        uint16_t* dst, size_t stride, int32_t mid)
+{
+    reduced_store(ctx, q, dst, stride, mid, 24u);
+}
+
+TOPOS_SIMD_TARGET
+void tc_half_full_store_avx2(const tc_quant_ctx* ctx, const int32_t q[64],
+                             uint16_t* dst, size_t stride, int32_t mid)
+{
+    reduced_store(ctx, q, dst, stride, mid, 63u);
+}
+
+TOPOS_SIMD_TARGET
+void tc_quarter_store_avx2(const tc_quant_ctx* ctx, const int32_t q[64],
+                           uint16_t* dst, size_t stride, int32_t mid)
+{
+    reduced_store(ctx, q, dst, stride, mid, 10u);
+}
+
+TOPOS_SIMD_TARGET
+void tc_dequant_inverse_5_16_avx2(const tc_quant_ctx* ctx, const int32_t q[64],
+                                  uint32_t phase, int32_t out[12])
+{
+    /* Tables are initialized by the frame's SIMD resolver. The caller
+     * supplies one of the four phases and requests all coefficients. */
+    const uint32_t samples = (3u - (phase & 1u)) * (3u - (phase >> 1u));
+    const int64_t limit = ctx->f_clamp > 0 ? ctx->f_clamp : TC_TRANSFORM_MAX_ABS_F;
+    const int64_t clamp = limit < TC_TRANSFORM_MAX_ABS_F_WIDE ? limit : TC_TRANSFORM_MAX_ABS_F_WIDE;
+    const __m256i zero = _mm256_setzero_si256();
+    uint64_t nonzero = 0u;
+    for (uint32_t base = 0u; base < 64u; base += 8u) {
+        const __m256i levels = _mm256_loadu_si256((const __m256i*)(q + base));
+        const uint32_t empty = (uint32_t)_mm256_movemask_ps(
+            _mm256_castsi256_ps(_mm256_cmpeq_epi32(levels, zero)));
+        nonzero |= (uint64_t)(empty ^ 255u) << base;
+    }
+    __m256i sum0 = zero, sum1 = zero, sum2 = zero;
+    while (nonzero != 0u) {
+        const uint32_t natural = tc_ctz64(nonzero);
+        nonzero &= nonzero - 1u;
+        int64_t v = (int64_t)q[natural] * (int64_t)ctx->Q[natural];
+        if (v > clamp) { v = clamp; }
+        else if (v < -clamp) { v = -clamp; }
+        const __m256i coeff = _mm256_set1_epi64x(v);
+        const __m256i* weights = (const __m256i*)kFiveSixteenthsWeights[phase][natural];
+        sum0 = _mm256_add_epi64(sum0, _mm256_mul_epi32(coeff, _mm256_load_si256(weights)));
+        if (samples > 4u) {
+            sum1 = _mm256_add_epi64(sum1, _mm256_mul_epi32(coeff, _mm256_load_si256(weights + 1)));
+        }
+        if (samples > 8u) {
+            sum2 = _mm256_add_epi64(sum2, _mm256_mul_epi32(coeff, _mm256_load_si256(weights + 2)));
+        }
+    }
+    _mm_storeu_si128((__m128i*)out, inverse_round_rows(sum0));
+    if (samples > 4u) { _mm_storeu_si128((__m128i*)(out + 4), inverse_round_rows(sum1)); }
+    if (samples > 8u) { _mm_storeu_si128((__m128i*)(out + 8), inverse_round_rows(sum2)); }
+}
+
+/* Exact-half fused dequant + inverse preview. It preserves the clamp and
+ * rounding of the generic sample kernel. Complete blocks share one scan
+ * across all four output rows, while cropped blocks write only a prefix. */
 #if defined(__GNUC__) || defined(__clang__)
 TOPOS_SIMD_TARGET
 #endif
@@ -537,6 +717,30 @@ void tc_dequant_inverse_samples_half_avx2_limited(const tc_quant_ctx* ctx,
     const int64_t fclamp = ctx->f_clamp > 0
         ? ctx->f_clamp : (int64_t)TC_TRANSFORM_MAX_ABS_F;
     const uint32_t limit = max_scan_pos > 63u ? 63u : (uint32_t)max_scan_pos;
+    if (count == 16u) {
+        const __m256i zero = _mm256_setzero_si256();
+        __m256i sums[4] = {zero, zero, zero, zero};
+        /* Each retained coefficient feeds all four rows. Scan and broadcast
+         * it once, keeping the same 64-bit sums and final rounding. */
+        for (uint32_t scan_pos = 0u; scan_pos <= limit; ++scan_pos) {
+            const uint32_t natural = kTcZigzag[scan_pos];
+            int64_t v = (int64_t)q[natural] * (int64_t)ctx->Q[natural];
+            if (v == 0) { continue; }
+            if (v > fclamp) { v = fclamp; }
+            else if (v < -fclamp) { v = -fclamp; }
+            const __m256i coeff = _mm256_set1_epi64x(v);
+            const int64_t* basis = kHalfSampleWeights[natural];
+            for (uint32_t row = 0u; row < 4u; ++row) {
+                const __m256i weights = _mm256_loadu_si256(
+                    (const __m256i*)(basis + row * 4u));
+                sums[row] = _mm256_add_epi64(sums[row], _mm256_mul_epi32(coeff, weights));
+            }
+        }
+        for (uint32_t row = 0u; row < 4u; ++row) {
+            _mm_storeu_si128((__m128i*)(out + row * 4u), inverse_round_rows(sums[row]));
+        }
+        return;
+    }
     /* Dequantize once per scan position, not once per 4-output SIMD batch.
      * Keeping scan order here also avoids the natural-order memset/scatter of
      * the older Fp[64] compose path while preserving the same clamping. */
@@ -579,11 +783,68 @@ void tc_dequant_inverse_samples_half_avx2_limited(const tc_quant_ctx* ctx,
  * 反量化 pass 与大部分 pass-B 乘法；稠密块成本与分离版相当。
  * 跳转形态跨块稳定（同一 zigzag 位置在不同块间稀疏性一致）→ 分支预测
  * 命中率高。行稀疏掩码 rowmask：bit u = 第 u 频率行存在非零系数。 */
-#if defined(__GNUC__) || defined(__clang__)
+static inline TOPOS_SIMD_TARGET __m256i inverse_round_split24(__m256i high, __m256i low)
+{
+    /* Normalize to base * 2^24 + remainder, with 0 <= remainder < 2^24.
+     * The negative rounding correction borrows only when remainder is zero. */
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i base = _mm256_add_epi32(high, _mm256_srai_epi32(low, 24));
+    const __m256i remainder = _mm256_and_si256(low, _mm256_set1_epi32(0xffffff));
+    const __m256i borrow = _mm256_and_si256(_mm256_cmpgt_epi32(zero, base),
+                                          _mm256_cmpeq_epi32(remainder, zero));
+    return _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(base, _mm256_set1_epi32(128)),
+                                             borrow), 8);
+}
+
+static inline int32_t dequant_narrow(int32_t value, uint32_t step)
+{
+    const int64_t coefficient = (int64_t)value * (int64_t)step;
+    if (coefficient > TC_TRANSFORM_MAX_ABS_F) { return TC_TRANSFORM_MAX_ABS_F; }
+    if (coefficient < -TC_TRANSFORM_MAX_ABS_F) { return -TC_TRANSFORM_MAX_ABS_F; }
+    return (int32_t)coefficient;
+}
+
 TOPOS_SIMD_TARGET
-#endif
-void tc_dequant_inverse_8x8_avx2(const tc_quant_ctx* ctx, const int32_t q[64],
-                                 int32_t xhat[64], uint32_t ac_rowmask)
+void tc_single_ac_store_avx2(const tc_quant_ctx* ctx, int32_t dc,
+                             uint32_t natural, int32_t ac, uint16_t* dst,
+                             size_t stride, int32_t mid, uint16_t max)
+{
+    /* Both coefficients are summed in 64 bits before the same final rounding
+     * as the separable inverse. The stored basis fits signed 32 bits. */
+    const __m256i bias = _mm256_set1_epi64x(
+        (int64_t)dequant_narrow(dc, ctx->Q[0]) * kSampleWeights[0][0]);
+    const __m256i scale = _mm256_set1_epi64x(dequant_narrow(ac, ctx->Q[natural]));
+    const __m128i vmid = _mm_set1_epi32(mid);
+    const __m128i vmax = _mm_set1_epi16((int16_t)max);
+    for (int y = 0; y < 8; ++y) {
+        const int64_t* basis = kSampleWeights[natural] + y * 8;
+        const __m256i left = _mm256_loadu_si256((const __m256i*)basis);
+        const __m256i right = _mm256_loadu_si256((const __m256i*)(basis + 4));
+        const __m128i a = inverse_round_rows(_mm256_add_epi64(bias, _mm256_mul_epi32(left, scale)));
+        const __m128i b = inverse_round_rows(_mm256_add_epi64(bias, _mm256_mul_epi32(right, scale)));
+        const __m128i pixels = _mm_packus_epi32(_mm_add_epi32(a, vmid), _mm_add_epi32(b, vmid));
+        _mm_storeu_si128((__m128i*)(dst + (size_t)y * stride), _mm_min_epu16(pixels, vmax));
+    }
+}
+
+static inline TOPOS_SIMD_TARGET __m256i inverse_pack(__m256i row, __m256i mirrored, int32_t bias)
+{
+    /* Add the level shift after signed rounding. Unsigned saturation followed
+     * by the depth limit implements clip(x + bias, 0, 2*bias - 1). Pack works
+     * within 128-bit lanes, so restore the two rows before storing them. */
+    const __m256i mid = _mm256_set1_epi32(bias);
+    const __m256i pixels = _mm256_packus_epi32(_mm256_add_epi32(row, mid),
+                                               _mm256_add_epi32(mirrored, mid));
+    const __m256i clipped = _mm256_min_epu16(pixels, _mm256_set1_epi16((int16_t)(2 * bias - 1)));
+    return _mm256_permute4x64_epi64(clipped, _MM_SHUFFLE(3, 1, 2, 0));
+}
+
+/* The wrappers pass a constant bias: 0 writes residuals to xhat, 512/2048
+ * write pixels to dst. Specialize on that constant so even a nullable caller
+ * argument cannot select the store to the other (always NULL) output. */
+static TOPOS_SIMD_INLINE TOPOS_SIMD_TARGET void inverse_8x8_core(
+    const tc_quant_ctx* ctx, const int32_t q[64], uint32_t ac_rowmask,
+    int32_t* xhat, uint16_t* dst, size_t stride, int32_t bias)
 {
     transform_avx2_tables_ensure();
     const uint32_t* Q = ctx->Q;
@@ -597,8 +858,11 @@ void tc_dequant_inverse_8x8_avx2(const tc_quant_ctx* ctx, const int32_t q[64],
     /* pass B（lanes = x0..3）：pe/po → B[u][0..3] / B[u][7..4]（permute 反转）。
      * 非零行内 8 个 v 无条件执行（与旧版「先 dequant 后 inverse」每系数
      * 同做乘加一致，仅把反量化内联为标量 imul、省 Fp 64 元素写读往返）；
-     * 整行零 → B[u] = 0（加零向量恒等）。 */
-    __m256i b[8][2];
+     * 活跃行直接拆成 BHi·2^24 + BLo，pass 3 跳过同一批零行。 */
+    const __m256i low_mask = _mm256_set1_epi32(0xffffff);
+    const __m256i dword_order = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+    __m256i bhi[8];
+    __m256i blo[8];
     for (int u = 0; u < 8; ++u) {
         if ((rowmask & (1u << u)) != 0u) {
             __m256i pe = _mm256_setzero_si256();
@@ -607,81 +871,232 @@ void tc_dequant_inverse_8x8_avx2(const tc_quant_ctx* ctx, const int32_t q[64],
                 const int32_t c0 = q[u * 8 + v];
                 /* 内联反量化（int64 精确 + 防御钳位，与 tc_dequant_block_ctx
                  * 同式；c0==0 → p=0，无分支） */
-                int64_t p = (int64_t)c0 * (int64_t)Q[u * 8 + v];
-                if (p > (int64_t)TC_TRANSFORM_MAX_ABS_F) { p = (int64_t)TC_TRANSFORM_MAX_ABS_F; }
-                else if (p < -(int64_t)TC_TRANSFORM_MAX_ABS_F) { p = -(int64_t)TC_TRANSFORM_MAX_ABS_F; }
+                const int32_t p = dequant_narrow(c0, Q[u * 8 + v]);
                 __m256i cv = _mm256_set1_epi64x(p);
                 __m256i pr = _mm256_mul_epi32(cv, _mm256_loadu_si256((const __m256i*)kWMb[u][v]));
                 if ((v & 1) == 0) { pe = _mm256_add_epi64(pe, pr); }
                 else { po = _mm256_add_epi64(po, pr); }
             }
-            b[u][0] = _mm256_add_epi64(pe, po);
-            b[u][1] = _mm256_permute4x64_epi64(_mm256_sub_epi64(pe, po), _MM_SHUFFLE(0, 1, 2, 3));
-        } else {
-            b[u][0] = _mm256_setzero_si256();
-            b[u][1] = _mm256_setzero_si256();
+            const __m256i left = _mm256_add_epi64(pe, po);
+            const __m256i right = _mm256_permute4x64_epi64(
+                _mm256_sub_epi64(pe, po), _MM_SHUFFLE(0, 1, 2, 3));
+            const __m256i left_dwords = _mm256_permutevar8x32_epi32(left, dword_order);
+            const __m256i right_dwords = _mm256_permutevar8x32_epi32(right, dword_order);
+            const __m256i low = _mm256_permute2x128_si256(left_dwords, right_dwords, 0x20);
+            const __m256i high = _mm256_permute2x128_si256(left_dwords, right_dwords, 0x31);
+            bhi[u] = _mm256_or_si256(_mm256_srli_epi32(low, 24), _mm256_slli_epi32(high, 8));
+            blo[u] = _mm256_and_si256(low, low_mask);
         }
     }
 
-    /* B 16-bit 分解：B = BHi·2^16 + BLo。 */
-    __m256i bhi[8][2];
-    __m256i blo[8][2];
-    {
-        const __m256i m16 = _mm256_set1_epi64x((int64_t)0xFFFF);
-        for (int u = 0; u < 8; ++u) {
-            for (int g = 0; g < 2; ++g) {
-                __m256i pair = _mm256_shuffle_epi32(b[u][g], _MM_SHUFFLE(3, 3, 1, 1));
-                bhi[u][g] = _mm256_or_si256(_mm256_srli_epi32(b[u][g], 16),
-                                            _mm256_slli_epi32(pair, 16));
-                blo[u][g] = _mm256_and_si256(b[u][g], m16);
+    /* The zero-frequency vertical basis is constant, so all eight rows are
+     * identical when only coefficient row 0 is active. */
+    if (rowmask == 1u) {
+        const __m256i basis = _mm256_set1_epi32(kM32[0][0]);
+        const __m256i row = inverse_round_split24(_mm256_mullo_epi32(basis, bhi[0]),
+                                                 _mm256_mullo_epi32(basis, blo[0]));
+        if (bias != 0) {
+            const __m128i pixels = _mm256_castsi256_si128(inverse_pack(row, row, bias));
+            for (size_t y = 0; y < 8; ++y) {
+                _mm_storeu_si128((__m128i*)(dst + y * stride), pixels);
+            }
+        } else {
+            for (int y = 0; y < 8; ++y) {
+                _mm256_storeu_si256((__m256i*)(xhat + y * 8), row);
             }
         }
+        return;
     }
 
-    /* pass 3（lanes = x0..3 / x4..7）+ 对称输出 + round32（u 行全零 → 跳过） */
-    const __m256i vr = _mm256_set1_epi64x((int64_t)1 << 31);
+    /* |B| < 2^46, so |BHi| <= 2^22 and BLo < 2^24. Even after combining
+     * mirrored rows, each sum is bounded by 8 * 13 * 2^24 < 2^31. */
     const __m256i zero = _mm256_setzero_si256();
     for (int y = 0; y < 4; ++y) {
-        for (int g = 0; g < 2; ++g) {
-            __m256i qe_hi = zero, qe_lo = zero;
-            __m256i qo_hi = zero, qo_lo = zero;
-            for (int u = 0; u < 8; ++u) {
-                if ((rowmask & (1u << u)) == 0u) { continue; } /* 加零项，跳过 */
-                __m256i my = _mm256_set1_epi64x((int64_t)kM32[u][y]);
-                __m256i hi = _mm256_mul_epi32(my, bhi[u][g]);
-                __m256i lo = _mm256_mul_epi32(my, blo[u][g]);
-                if ((u & 1) == 0) {
-                    qe_hi = _mm256_add_epi64(qe_hi, hi);
-                    qe_lo = _mm256_add_epi64(qe_lo, lo);
-                } else {
-                    qo_hi = _mm256_add_epi64(qo_hi, hi);
-                    qo_lo = _mm256_add_epi64(qo_lo, lo);
-                }
-            }
-            __m256i te = _mm256_add_epi64(_mm256_slli_epi64(qe_hi, 16), qe_lo);
-            __m256i to = _mm256_add_epi64(_mm256_slli_epi64(qo_hi, 16), qo_lo);
-            __m256i tp = _mm256_add_epi64(te, to);
-            __m256i tm = _mm256_sub_epi64(te, to);
-            TOPOS_ALIGNED32 int64_t op[4];
-            TOPOS_ALIGNED32 int64_t om[4];
-            {
-                __m256i sg = _mm256_cmpgt_epi64(zero, tp);
-                __m256i av = _mm256_sub_epi64(_mm256_xor_si256(tp, sg), sg);
-                __m256i r = _mm256_srli_epi64(_mm256_add_epi64(av, vr), 32);
-                _mm256_store_si256((__m256i*)op, _mm256_sub_epi64(_mm256_xor_si256(r, sg), sg));
-            }
-            {
-                __m256i sg = _mm256_cmpgt_epi64(zero, tm);
-                __m256i av = _mm256_sub_epi64(_mm256_xor_si256(tm, sg), sg);
-                __m256i r = _mm256_srli_epi64(_mm256_add_epi64(av, vr), 32);
-                _mm256_store_si256((__m256i*)om, _mm256_sub_epi64(_mm256_xor_si256(r, sg), sg));
-            }
-            for (int i = 0; i < 4; ++i) {
-                xhat[y * 8 + g * 4 + i] = (int32_t)op[i];
-                xhat[(7 - y) * 8 + g * 4 + i] = (int32_t)om[i];
+        __m256i qe_hi = zero, qe_lo = zero;
+        __m256i qo_hi = zero, qo_lo = zero;
+        for (int u = 0; u < 8; ++u) {
+            if ((rowmask & (1u << u)) == 0u) { continue; }
+            const __m256i my = _mm256_set1_epi32(kM32[u][y]);
+            const __m256i hi = _mm256_mullo_epi32(my, bhi[u]);
+            const __m256i lo = _mm256_mullo_epi32(my, blo[u]);
+            if ((u & 1) == 0) {
+                qe_hi = _mm256_add_epi32(qe_hi, hi);
+                qe_lo = _mm256_add_epi32(qe_lo, lo);
+            } else {
+                qo_hi = _mm256_add_epi32(qo_hi, hi);
+                qo_lo = _mm256_add_epi32(qo_lo, lo);
             }
         }
+        const __m256i row = inverse_round_split24(_mm256_add_epi32(qe_hi, qo_hi),
+                                                 _mm256_add_epi32(qe_lo, qo_lo));
+        const __m256i mirrored = inverse_round_split24(_mm256_sub_epi32(qe_hi, qo_hi),
+                                                      _mm256_sub_epi32(qe_lo, qo_lo));
+        if (bias != 0) {
+            const __m256i pixels = inverse_pack(row, mirrored, bias);
+            _mm_storeu_si128((__m128i*)(dst + (size_t)y * stride),
+                             _mm256_castsi256_si128(pixels));
+            _mm_storeu_si128((__m128i*)(dst + (size_t)(7 - y) * stride),
+                             _mm256_extracti128_si256(pixels, 1));
+        } else {
+            _mm256_storeu_si256((__m256i*)(xhat + y * 8), row);
+            _mm256_storeu_si256((__m256i*)(xhat + (7 - y) * 8), mirrored);
+        }
     }
+}
+
+TOPOS_SIMD_TARGET
+void tc_dequant_inverse_8x8_avx2(const tc_quant_ctx* ctx, const int32_t q[64],
+                                 int32_t xhat[64], uint32_t ac_rowmask)
+{
+    inverse_8x8_core(ctx, q, ac_rowmask, xhat, NULL, 0u, 0);
+}
+
+TOPOS_SIMD_TARGET
+void tc_inverse_store10_avx2(const tc_quant_ctx* ctx, const int32_t q[64],
+                             uint32_t ac_rowmask, uint16_t* dst, size_t stride)
+{
+    inverse_8x8_core(ctx, q, ac_rowmask, NULL, dst, stride, 512);
+}
+
+TOPOS_SIMD_TARGET
+void tc_inverse_store12_avx2(const tc_quant_ctx* ctx, const int32_t q[64],
+                             uint32_t ac_rowmask, uint16_t* dst, size_t stride)
+{
+    inverse_8x8_core(ctx, q, ac_rowmask, NULL, dst, stride, 2048);
+}
+
+/* |row| < 2^31 and 1 <= step <= 16384. Write |row| = hi*65536 + lo.
+ * hi is a positive signed word or zero, lo is unsigned. The upper
+ * 16 bits of lo*step keep every bit needed for rounding. After adding
+ * 32768 and shifting, reapply the sign to round ties away from zero. */
+static inline TOPOS_SIMD_TARGET __m128i flat_store_row(__m256i row, __m256i step, int32_t bias)
+{
+    const __m256i mag = _mm256_abs_epi32(row);
+    const __m256i hi = _mm256_madd_epi16(mag, _mm256_slli_epi32(step, 16));
+    const __m256i lo = _mm256_mulhi_epu16(mag, step);
+    const __m256i top = _mm256_add_epi32(hi, lo);
+    const __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(top, _mm256_set1_epi32(32768)), 16);
+    const __m256i pixels = _mm256_add_epi32(_mm256_sign_epi32(rounded, row), _mm256_set1_epi32(bias));
+    const __m128i packed = _mm_packus_epi32(_mm256_castsi256_si128(pixels),
+                                           _mm256_extracti128_si256(pixels, 1));
+    return _mm_min_epu16(packed, _mm_set1_epi16((int16_t)(2 * bias - 1)));
+}
+
+/* Uniform Q <= 16384, verified at slice entry. Moving Q after both passes
+ * is exact when no coefficient would be clamped. The DC weight is
+ * 2350*13*13, any AC weight <= 10228*13*13. Bounding |DC| + 4*sum|AC|
+ * by 4800 bounds every partial sum by 1200*10228*13*13 < INT32_MAX.
+ * Each AC times Q is then <= 1200*16384 < 2^25. Check DC separately. */
+static TOPOS_SIMD_INLINE TOPOS_SIMD_TARGET void inverse_store_flat(
+    const tc_quant_ctx* ctx, const int32_t q[64], uint32_t ac_rowmask,
+    uint16_t* dst, size_t stride, int32_t bias)
+{
+    const __m256i zero = _mm256_setzero_si256();
+    /* Keep the sum exact through 4800. Saturation or truncation can
+     * only occur strictly above that rejection threshold. In particular
+     * abs(INT16_MIN) is unsigned 32768 until the final unsigned min. */
+    __m256i subtotal = zero;
+    __m256i packed[4];
+    for (int i = 0; i < 64; i += 16) {
+        const __m256i a = _mm256_loadu_si256((const __m256i*)(q + i));
+        const __m256i b = _mm256_loadu_si256((const __m256i*)(q + i + 8));
+        const __m256i pair = _mm256_packs_epi32(a, b);
+        packed[i / 16] = pair;
+        subtotal = _mm256_adds_epu16(subtotal, _mm256_abs_epi16(pair));
+    }
+    const __m256i capped = _mm256_min_epu16(subtotal, _mm256_set1_epi16(32767));
+    const __m256i magnitudes = _mm256_madd_epi16(capped, _mm256_set1_epi16(1));
+    __m128i sums = _mm_add_epi32(_mm256_castsi256_si128(magnitudes),
+                                _mm256_extracti128_si256(magnitudes, 1));
+    sums = _mm_add_epi32(sums, _mm_srli_si128(sums, 8));
+    sums = _mm_add_epi32(sums, _mm_srli_si128(sums, 4));
+    const uint32_t total = (uint32_t)_mm_cvtsi128_si32(sums);
+    const uint32_t dc = q[0] < 0 ? 0u - (uint32_t)q[0] : (uint32_t)q[0];
+    if (total > 4800u || dc + 4u * (total - dc) > 4800u
+            || dc * ctx->Q[0] > TC_TRANSFORM_MAX_ABS_F) {
+        if (bias == 512) { tc_inverse_store10_avx2(ctx, q, ac_rowmask, dst, stride); }
+        else { tc_inverse_store12_avx2(ctx, q, ac_rowmask, dst, stride); }
+        return;
+    }
+
+    /* Pair rows by SIMD half, with lanes x=0..3. Each v contributes
+     * madd((q,5*q), (weight%5,weight/5)) = q*weight exactly.
+     * 5*4800 <= INT16_MAX and 10228*13/5 <= INT16_MAX. Non-active
+     * rows have all-zero coefficients by the row mask contract. */
+    __m256i rows[8];
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (int i = 0; i < 4; ++i) {
+        if ((ac_rowmask & (3u << (2 * i))) == 0u) {
+            rows[2 * i] = zero;
+            rows[2 * i + 1] = zero;
+            continue;
+        }
+        const __m256i q16 = _mm256_permute4x64_epi64(packed[i], _MM_SHUFFLE(3, 1, 2, 0));
+        const __m256i q5 = _mm256_add_epi16(q16, _mm256_slli_epi16(q16, 2));
+        const __m256i lo = _mm256_unpacklo_epi16(q16, q5);
+        const __m256i hi = _mm256_unpackhi_epi16(q16, q5);
+#define TC_WM5(V, HALF, P) _mm256_madd_epi16(                                  \
+            _mm256_shuffle_epi32(HALF, _MM_SHUFFLE(P, P, P, P)),                \
+            _mm256_load_si256((const __m256i*)kWM5[i][V]))
+        const __m256i even = _mm256_add_epi32(
+            _mm256_add_epi32(TC_WM5(0, lo, 0), TC_WM5(2, lo, 2)),
+            _mm256_add_epi32(TC_WM5(4, hi, 0), TC_WM5(6, hi, 2)));
+        const __m256i odd = _mm256_add_epi32(
+            _mm256_add_epi32(TC_WM5(1, lo, 1), TC_WM5(3, lo, 3)),
+            _mm256_add_epi32(TC_WM5(5, hi, 1), TC_WM5(7, hi, 3)));
+#undef TC_WM5
+        const __m256i left = _mm256_add_epi32(even, odd);
+        const __m256i right = _mm256_shuffle_epi32(
+            _mm256_sub_epi32(even, odd), _MM_SHUFFLE(0, 1, 2, 3));
+        rows[2 * i] = _mm256_permute2x128_si256(left, right, 0x20);
+        rows[2 * i + 1] = _mm256_permute2x128_si256(left, right, 0x31);
+    }
+    const __m256i step = _mm256_set1_epi32((int32_t)ctx->Q[0]);
+    /* Only frequency row 0 is present. Its vertical basis is constant. */
+    if (ac_rowmask == 1u) {
+        const __m256i row = _mm256_mullo_epi32(rows[0], _mm256_set1_epi32(kTransformM[0]));
+        const __m128i pixels = flat_store_row(row, step, bias);
+        for (size_t y = 0; y < 8; ++y) {
+            _mm_storeu_si128((__m128i*)(dst + y * stride), pixels);
+        }
+        return;
+    }
+    /* Expose constant multipliers and symmetry in the vertical basis. */
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (int y = 0; y < 4; ++y) {
+        __m256i even = zero, odd = zero;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (int u = 0; u < 8; ++u) {
+            const __m256i basis = _mm256_set1_epi32(kTransformM[u * 8 + y]);
+            const __m256i p = _mm256_mullo_epi32(rows[u], basis);
+            if (u & 1) { odd = _mm256_add_epi32(odd, p); }
+            else { even = _mm256_add_epi32(even, p); }
+        }
+        _mm_storeu_si128((__m128i*)(dst + (size_t)y * stride),
+                         flat_store_row(_mm256_add_epi32(even, odd), step, bias));
+        _mm_storeu_si128((__m128i*)(dst + (size_t)(7 - y) * stride),
+                         flat_store_row(_mm256_sub_epi32(even, odd), step, bias));
+    }
+}
+
+TOPOS_SIMD_TARGET
+void tc_inverse_store10_flat_avx2(const tc_quant_ctx* ctx, const int32_t q[64],
+                                  uint32_t ac_rowmask, uint16_t* dst, size_t stride)
+{
+    inverse_store_flat(ctx, q, ac_rowmask, dst, stride, 512);
+}
+
+TOPOS_SIMD_TARGET
+void tc_inverse_store12_flat_avx2(const tc_quant_ctx* ctx, const int32_t q[64],
+                                  uint32_t ac_rowmask, uint16_t* dst, size_t stride)
+{
+    inverse_store_flat(ctx, q, ac_rowmask, dst, stride, 2048);
 }
 
 #endif /* x86_64 */
@@ -952,49 +1367,38 @@ TOPOS_SIMD_TARGET
 void tc_quant_block_nat_avx2(const tc_quant_ctx* ctx, const int32_t* F,
                              int32_t* q_out, uint64_t* nz_nat)
 {
-    const __m256i vmax = _mm256_set1_epi32(TC_TRANSFORM_MAX_ABS_F);
-    const __m256i zero = _mm256_setzero_si256();
-    const __m256i lomask = _mm256_set1_epi32((int32_t)0xFFFFFFFFu);
-    const __m256i m25 = _mm256_set1_epi64x((int64_t)(UINT64_C(0x1FFFFFF)));
     uint64_t nz = 0u;
+    if (ctx->avx2_fast_div == 0u) {
+        tc_quant_block_ctx(ctx, F, q_out);
+        for (int i = 0; i < 64; ++i) {
+            nz |= (uint64_t)(q_out[i] != 0) << i;
+        }
+        *nz_nat = nz;
+        return;
+    }
+
+    const int32_t clamp = ctx->f_clamp > 0 ? (int32_t)ctx->f_clamp : TC_TRANSFORM_MAX_ABS_F;
+    const __m256i vmax = _mm256_set1_epi32(clamp);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i lomask = _mm256_set1_epi64x(UINT32_MAX);
 
     for (int v = 0; v < 8; ++v) {
         __m256i f = _mm256_loadu_si256((const __m256i*)(F + v * 8));
         f = _mm256_min_epi32(_mm256_max_epi32(f, _mm256_sub_epi32(zero, vmax)), vmax);
         const __m256i mag = _mm256_abs_epi32(f);
-        const __m256i num = _mm256_add_epi32(
-            mag, _mm256_loadu_si256((const __m256i*)(ctx->half + v * 8)));
-        const __m256i nd = _mm256_sub_epi32(
-            num, _mm256_loadu_si256((const __m256i*)(ctx->dz + v * 8)));
-        const __m256i ne = _mm256_max_epi32(nd, zero);
+        const __m256i ne = _mm256_add_epi32(
+            mag, _mm256_loadu_si256((const __m256i*)(ctx->avx2_bias + v * 8)));
 
-        const __m256i m1 = _mm256_loadu_si256((const __m256i*)(ctx->fd_nat_m1 + v * 8));
-        const __m256i m0 = _mm256_loadu_si256((const __m256i*)(ctx->fd_nat_m0 + v * 8));
-        const __m256i ne_e = _mm256_and_si256(ne, lomask);
-        const __m256i ne_o = _mm256_srli_epi64(ne, 32);
-        const __m256i m1_e = _mm256_and_si256(m1, lomask);
-        const __m256i m1_o = _mm256_srli_epi64(m1, 32);
-        const __m256i m0_e = _mm256_and_si256(m0, lomask);
-        const __m256i m0_o = _mm256_srli_epi64(m0, 32);
-        const __m256i x_e = _mm256_mul_epu32(ne_e, m1_e);
-        const __m256i x_o = _mm256_mul_epu32(ne_o, m1_o);
-        const __m256i y_e = _mm256_mul_epu32(ne_e, m0_e);
-        const __m256i y_o = _mm256_mul_epu32(ne_o, m0_o);
-
-        const __m256i q_e = _mm256_add_epi64(
-            _mm256_srli_epi64(x_e, 25),
-            _mm256_srli_epi64(
-                _mm256_add_epi64(
-                    _mm256_slli_epi64(_mm256_and_si256(x_e, m25), 26), y_e), 51));
-        const __m256i q_o = _mm256_add_epi64(
-            _mm256_srli_epi64(x_o, 25),
-            _mm256_srli_epi64(
-                _mm256_add_epi64(
-                    _mm256_slli_epi64(_mm256_and_si256(x_o, m25), 26), y_o), 51));
-
-        const __m256i q_e32 = _mm256_shuffle_epi32(q_e, 0x08);
-        const __m256i q_o32 = _mm256_shuffle_epi32(q_o, 0x08);
-        const __m256i q8 = _mm256_unpacklo_epi32(q_e32, q_o32);
+        const __m256i multiplier =
+            _mm256_loadu_si256((const __m256i*)(ctx->avx2_multiplier + v * 8));
+        const __m256i shifts =
+            _mm256_loadu_si256((const __m256i*)(ctx->avx2_shift + v * 8));
+        const __m256i even = _mm256_srlv_epi64(
+            _mm256_mul_epu32(ne, multiplier), _mm256_and_si256(shifts, lomask));
+        const __m256i odd = _mm256_srlv_epi64(
+            _mm256_mul_epu32(_mm256_srli_epi64(ne, 32), _mm256_srli_epi64(multiplier, 32)),
+            _mm256_srli_epi64(shifts, 32));
+        const __m256i q8 = _mm256_or_si256(even, _mm256_slli_epi64(odd, 32));
         const __m256i qz = _mm256_sign_epi32(q8, f);
         _mm256_storeu_si256((__m256i*)(q_out + v * 8), qz);
         const uint32_t zbits = (uint32_t)_mm256_movemask_ps(

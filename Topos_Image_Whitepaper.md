@@ -1,224 +1,235 @@
-# Topos Image (.toos) White Paper
+# Topos Image Whitepaper
 
-**A Still-Image Intermediate Format Built on the Topos Video Codec Core · V1 Preview**
+**.toos still images and linear HDR sequences** · v0.1.0-preview · Apache-2.0
 
-Version 1.0 · 2026-09-05 · Released under the Apache License 2.0
+[简体中文](Topos_Image_白皮书.md) · [Video whitepaper](Topos_Codec_Whitepaper.md) · [Project overview](README.md)
 
----
+A `.toos` file holds one picture. The **TPIM** envelope describes the samples, color and metadata. The **TPIC** payload contains one complete intra packet. Pictures and video share the same transform, quantization and entropy coding implementation. A render farm can replace a failed frame individually, and a compositor can open the exact frame it needs.
 
-## 1. Introduction
+**Start by identifying what a sample means.** A 16-bit word in memory may hold integer luma, a sensor sample, a mapped half-float value or a companded color code. Read `image_profile` and `sample_kind` before deciding how to decode or resize it.
 
-**Topos Image (`.toos`)** is a still-image intermediate format built on top of the Topos Video Codec core: one `.toos` file = a **TPIM file envelope** + **one complete TPIC intra-frame packet** — the exact same single-frame coded packet used by the video pipeline.
+[Selection](#choose) · [FLOAT](#float) · [Presets](#tiers) · [Structure](#format) · [Experiment](#example) · [Integration](#api)
 
-The format rests on one load-bearing constraint, which is also its main reliability guarantee: **the file layer (TPIM) performs no pixel codec mathematics whatsoever**. Beyond envelope, directory, CRC and image-semantic metadata, pixel coding is 100% shared with the same `libtopos_codec` core (exact integer transform, quantization matrices, V2 canonical VLC entropy coding). The specification freezes a "no second implementation" rule, which structurally prevents divergence between the video and image decode paths.
+<a id="choose"></a>
 
-Positioning: a high-fidelity image intermediate format for VFX compositing, grading, texturing and render caches — **high quality + self-describing metadata + atomic writes + sequence-friendly** — while decoding faster than PNG.
+## 1. Choose for the next operation
 
-## 2. Design Goals
-
-| Goal | Description |
-| --- | --- |
-| One core with video | Pixel coding 100% shared with the video codec; the same golden gates cover both; zero implementation fork |
-| Deterministic output | Identical inputs produce byte-identical files; `tc_image_write` is reproducible by contract |
-| Verifiable structure | 64-byte preamble + directory + per-chunk CRC-32; `toos verify --deep` streams the full check |
-| Self-describing metadata | ICC profile, OCIO config name, EXIF, XMP and a SHA-256 fingerprint travel with the image |
-| Alpha as a first-class citizen | straight (lossless A16) and premultiplied (bounded, declared error) are explicitly distinct semantics |
-| Atomic persistence | temp file in the same directory → fully written → validated → renamed; failures clean up — never a half-written image |
-| Explicit capability bounds | capabilities are machine-readable (manifest + `tc_image_query_capabilities`); unsupported means rejected, never guessed |
-
-## 3. File Format Essentials
-
-- **Extension**: `.toos` (the only one); MIME `image/x-toos`; file type is determined by the `TPIM` magic. The inner coded packet keeps the video pipeline's `TPIC` magic.
-- **Container**: 64-byte preamble (version / file size / directory offset / CRC-32) → 32-byte directory entries × n (chunk FourCC / flags / offset / size / crc32) → chunks; **all big-endian**; serializing raw C structs is forbidden.
-- **Chunk system**:
-  - critical: `IDSC` (128-byte image description, frozen field-by-field) + `PIXL` (the complete TPIC packet, ≤ 256 MiB);
-  - optional: `ICCP` (ICC profile) / `OCIO` (config name) / `EXIF` / `XMP` / `THMB` (dispensable thumbnail) / `HASH` (SHA-256);
-  - `TILE` / `MIPM` etc. are v1-reserved and handled as unknown (unknown *critical* chunks refuse to decode — forward-safe).
-- **Consistency gate**: ten cross-checks between `IDSC` and `PIXL` (dimensions / profile / bit depth / alpha / CICP / SAR / header CRC …), plus `tc_image_derive_idsc` to derive the description from the packet — hand-assembling an inconsistent one is impossible by design.
-- **Hard limits**: 8192×8192 pixels; bounded parsing allocations (directory + IDSC ≤ 64 KiB).
-- **Explicitly out of scope for v1**: half/float precision, tiles/ROI, mipmaps, multi-image, in-browser decoding.
-
-## 4. Color Modes
-
-| ID | Name | Pixel format | Bit depth | Status & positioning |
-| --- | --- | --- | --- | --- |
-| 0 | Image Preview | YUV 4:2:2 | 10/12 | size-first; chroma subsampled (explicitly not color-lossless) |
-| 1 | Image HQ | GBR 4:4:4 | 10 | **the main tier for VFX beauty / textures / render caches**; RGB pass-through, no YUV round trip |
-| 2 | Image XQ | GBR 4:4:4 | 12 | high-precision integer intermediate |
-| 3 | Image RAW (TRAW) | Bayer CFA 4 phase planes (R/Gr/Gb/B, each W/2×H/2) | 12/16 | camera-RAW production tier: 12-bit Log (transfer=TRAW_LOG0) production / 16-bit Linear archival; the decoder passes phase planes through and debayer/ISP is consumed by the application. Re-assigned from reserved value 3 (Image Lossless) on 2026-09-13 — lossless semantics are carried by the RAW Linear mode |
-| 4 | Image HF (float) | GBR 4:4:4 | 16 (float16) | HALF sample domain (spec §15): HDR linear compositing intermediate; the sample domain is self-described by IDSC sample_kind and enters the same integer encode kernel through a frozen monotone map |
-
-The GBR 4:4:4 path (identity matrix) lets RGB compositing sources avoid any YUV round trip; the RAW path keeps native camera CFA data unbaked until a non-destructive ISP pass.
-
-## 5. Encoding Tier System
-
-All 22 tiers (`toos encode --tier`; aligned three-way with the CLI preset table and `docs/capability_manifest.json` as of 2026-09-21 — application/UI names derive from the same registry). Anchors are CLI-measured per-frame file sizes:
-
-**Integer families** (YUV 4:2:2 and GBR 4:4:4):
-
-| Tier | Format | Q-matrix | qp | ≈MB/frame (1080p) | Fidelity & use |
-| --- | --- | --- | ---: | ---: | --- |
-| **Topos 422 Low** | YUV 4:2:2 10-bit | 422 Low Compact | 63 | 1.08 | preview / review / proxies |
-| **Topos 422 Medium** | YUV 4:2:2 10-bit | Standard | 61 | 1.29 | smaller than PNG 8-bit on the same material |
-| **Topos 422 High** | YUV 4:2:2 10-bit | Standard | 58 | 1.71 | the PNG-anchored tier (PNG 8-bit ≈ 2.04 MB) |
-| **Topos 422 Ultra** (default) | YUV 4:2:2 10-bit | flat | 58 | 2.86 | visually lossless class |
-| **Topos 444 High** | GBR 4:4:4 10-bit | Standard | 63 | 1.30 | full-chroma compositing compact tier (revision 6: ProRes 4444 depth parity) |
-| **Topos 444 Ultra** | GBR 4:4:4 10-bit | flat | 58 | 3.40 | full-chroma visually lossless class |
-
-**Float family** (GBR 4:4:4 float16, image_profile 4 + linear transfer; v1.8 product naming ADR-C057 — **not lossless-chasing**: smaller files + very good quality + real-time encode/decode; anchors = mean of three real 2K video frames, spec §15.3):
-
-| Tier | Format | qp | ≈MB/frame (1080p) | Fidelity & use |
-| --- | --- | ---: | ---: | --- |
-| **toos Low 16bit float** | GBR float16 | 82 | 0.38 | review proxy (PSNR ≈ 36 dB) |
-| **toos Medium 16bit float** | GBR float16 | 72 | 0.99 | proxy (PSNR ≈ 44 dB) |
-| **toos High 16bit float** | GBR float16 | 58 | 4.45 | high quality (PSNR ≈ 71 dB, 2.6–3.2:1) |
-| **toos Ultra 16bit float** | GBR float16 | 44 | 5.75 | visually transparent (±2 half-ULP; smaller than EXR half zip16 on the same frame) |
-
-**RAW family** (TRAW: pf=3 CFA 4 phase planes + profile 7 + frozen qm0; input is 4 phase planes R/Gr/Gb/B concatenated as uint16 LE. Ratio names are CQ positioning labels — size floats with content, no rate control. 12-bit = Log production (transfer=TRAW_LOG0), 16-bit = Linear archival):
-
-| Tier | Format | qp | Nominal anchor¹ (≈MB/frame 1080p) | Positioning |
-| --- | --- | ---: | ---: | --- |
-| **Topos RAW 12-bit 2:1** | CFA 12-bit Log | 45 | 2.07 | near-lossless production |
-| **Topos RAW 12-bit 4:1** (RAW default) | CFA 12-bit Log | 59 | 1.04 | transparency-line production tier |
-| **Topos RAW 12-bit 6:1** | CFA 12-bit Log | 64 | 0.69 | production tier |
-| **Topos RAW 12-bit 8:1** | CFA 12-bit Log | 66 | 0.52 | production tier |
-| **Topos RAW 12-bit 12:1** | CFA 12-bit Log | 68 | 0.35 | production tier |
-| **Topos RAW 12-bit 16:1** | CFA 12-bit Log | 70 | 0.26 | review proxy |
-| **Topos RAW 16-bit 2:1** | CFA 16-bit Linear | 51 | 2.07 | near-lossless archival (measured 1.5–2.0:1) |
-| **Topos RAW 16-bit 4:1** (RAW default) | CFA 16-bit Linear | 72 | 1.04 | archival default (measured 3.0–6.2:1) |
-| **Topos RAW 16-bit 6:1** | CFA 16-bit Linear | 76 | 0.69 | archival (measured 3.8–10.8:1) |
-| **Topos RAW 16-bit 8:1** | CFA 16-bit Linear | 78 | 0.52 | archival (measured 4.4–14.7:1) |
-| **Topos RAW 16-bit 12:1** | CFA 16-bit Linear | 80 | 0.35 | archival (measured 5.2–21.1:1) |
-| **Topos RAW 16-bit 16:1** | CFA 16-bit Linear | 82 | 0.26 | review proxy (measured 6.5–31.9:1) |
-
-> ¹ RAW anchors are derived from the nominal ratio (CFA single-plane 16-bit container nominal 4.15 MB per 1080p frame ÷ N), not a measured promise — actual ratios float with content.
-
-### 5.1 Naming Rules (unified across the product line)
-
-| Rule | Content | Example |
+| Next step | Starting point | What to preserve |
 | --- | --- | --- |
-| N-1 Family prefix | video line `Topos` (capitalized, MOV container); image line `toos` (lowercase, `.toos` files) | `Topos 422 HQ` / `toos High 12bit` |
-| N-4 Image integer tiers | `toos <Quality> <bd>bit`, Quality ∈ {Low, Medium, High, Ultra} (422 quality ladder; the 444 family is not in the ladder and falls back to the Image HQ class name in-file) | `toos High 12bit` |
-| N-5 Image float tiers | `toos <Quality> <bd>bit float` (HALF domain; a future 32-bit tier only changes the depth number) | `toos Ultra 16bit float` |
-| N-6 Image RAW tier (in-file/TMET name) | `toos RAW <bd>bit <N>:1` — lowercase image-family prefix, bit depth without hyphen; spec/whitepaper prose always uses the hyphenated N-3 form `Topos RAW <bd>-bit <N>:1` | `toos RAW 12bit 4:1` |
-| N-7 Single registry | every output-specification surface (image-sequence export / Quick Export / CLI `--tier` / probe display / TMET label) derives from one tier registry (`src/shared/codec/topos_profiles.py`, `TOPOS_IMAGE_TIERS`) | — |
-| N-8 Words tier names never carry | Log/Linear, lossless, experimental and similar positioning words live in prose and docs only | — |
+| Browse or review many frames | `422-low` or `422-medium` | Prioritize luma detail and accept half horizontal chroma resolution |
+| Store graphics, textures or titles | `444-high` or `444-ultra` | Keep independent G, B and R samples at every pixel without a YUV round trip |
+| Adjust exposure or composite in linear light | `float-standard` or `float-hq` | Negative values, highlights above 1.0 and optional half-precision alpha |
+| Continue an existing HALF pipeline | `float-high` or `float-ultra` | Keep the original 16-bit monotonic mapping and check downstream compatibility |
+| Defer camera development | `raw12-4` or `raw16-4` | Four Bayer phases and camera metadata for a host development pipeline |
 
-Product semantics, stated honestly:
+**Two similar names deserve attention.** `float-high` selects HALF. `float-hq` selects TOPOS FLOAT. Both decode to linear float16 planes, but they use different mappings and code depths. Older HALF readers need profile 5 and highlight-curve support to read new FLOAT files correctly.
 
-- The tiers target **"excellent quality at a relatively small size" — there is no mathematically lossless tier**; true lossless is `--qp 28` (10-bit), `--half --qp 20/32` (float domain, spec §15), or a lossless container (PNG/EXR/TIFF).
-- The qp domain is 0–95 (v1.5 extension); float/RAW tier anchors sit at 44–82.
-- **The size gap versus the video tiers is structural**: image frames are self-contained (random access + metadata + atomic writes) and lack the video pipeline's per-frame bitrate closed loop — a property, not a defect; the two size tables must not be compared directly.
-- For proxy workflows a half-resolution pipeline is recommended: 960×540 + 422 Low ≈ 0.4 MB/frame (≈ 30% of full-resolution Low).
-- Tiers are **explicitly queryable capability declarations**: with no `--tier`, the integer default is 422 Ultra (qm0 qp58); RAW defaults to raw12-4 (log production transparency line).
+### Six image profiles
 
-## 6. Alpha and Metadata
+| Image ID | Name | sample_kind | Color or sensor samples | TPIC profile |
+| --- | --- | --- | --- | --- |
+| 0 | Image Preview | 0 · UINT | YUV 4:2:2 · 10/12-bit | 3 |
+| 1 | Image HQ | 0 · UINT | GBR · 10-bit | 5 |
+| 2 | Image XQ | 0 · UINT | GBR · 12-bit | 5 / 6 |
+| 3 | Image RAW | 0 · UINT | Bayer CFA · 12/16-bit | 7 |
+| 4 | Image HALF | 1 · HALF | GBR · binary16 | 5 |
+| 5 | TOPOS FLOAT | 2 · FLOAT | GBR · 10/12-bit companded | 5 |
 
-- **Three explicit states**: absent / straight (A16 container, lossless pass-through 0..65535) / premultiplied (bounded, must declare `alpha_bit_depth` ∈ {8,10,12} and the measured `alpha_max_abs_err`).
-- Alpha is a full-resolution independent plane: never subsampled, never pushed into the color dead-zone; RGB coded values at alpha=0 are preserved verbatim.
-- Metadata chunks are read with validation (ICC must contain the `acsp` signature, OCIO names must be printable UTF-8); conflicts are hard errors, never silently swallowed.
+The image profile and TPIC bitstream profile have separate numbering. HALF and FLOAT can both carry TPIC profile 5. The outer `IDSC` tells the reader how to interpret color. Integer GBR images support 10 and 12 bits. Treating 16-bit integer GBR video as image profile 4 would change the sample meaning.
 
-## 7. Sequence Support
+<a id="float"></a>
 
-First-class render-sequence support (`ToposImageSequence` / MediaSource protocol):
+## 2. From linear light to TOPOS FLOAT
 
-- **Frozen frame-number grammar**: `<prefix><frame><suffix>`, negative numbers allowed, optional zero padding; padding width is strict (`frame_1` and `frame_0001` are different sequences).
-- **Step anchor semantics**: `(frame - anchor) % step == 0`, anchored to absolute frame numbers — independent of which files happen to exist in the directory.
-- **Missing-frame policies**: skip (jump to nearest successor) / error (hole in range fails) / hold (reuse nearest predecessor, bounded consecutive holes) — a missing frame is never silently faked.
-- **Bounded resources**: one background prefetch thread + generation cancel (seek invalidates), an LRU byte budget for decoded planes; frame-level parallelism = 1 × slice-level parallelism, never oversubscribing the CPU.
-
-## 8. Usage
-
-### 8.1 Building
-
-The image layer builds together with `libtopos_codec` (same CMake project, no extra dependencies):
-
-```bash
-cmake -S native -B build/release -DCMAKE_BUILD_TYPE=Release
-cmake --build build/release -j          # produces libtopos_codec + the toos CLI
+```mermaid
+flowchart LR
+    A["Linear GBR"] --> B["10/12-bit companding"]
+    B --> C["Lossy color coding"]
+    D["Optional alpha"] --> E["Lossless binary16"]
+    C --> H["TPIC packet"]
+    E --> H
+    H --> F["TPIM file"]
+    G["IDSC curve flag"] --> F
 ```
 
-### 8.2 C API (`topos_image.h`, ABI v1, 38-symbol export gate)
+1. **Identify the source transfer function.** Linearize display-encoded input once. A scene-linear render can go straight in. Keep display tone mapping out of intermediates intended for further exposure adjustments.
+2. **Map finite values.** FLOAT accepts negative samples and highlights above 1. Binary32 input is rounded to binary16. NaN, infinity and conversion overflow are rejected. Channels map independently to 10- or 12-bit codes before lossy compression. Small values can merge, and extreme highlights can show larger relative errors.
+3. **Select the inverse curve from the file.** Bit 1 of `IDSC.flags` selects the original curve when clear and the highlight curve when set. Preserve this flag when rewrapping a payload. Recover linear values before applying exposure, interpolation, resizing or compositing.
+4. **Apply the display transform last.** Decoded RGB still uses the declared primaries. Convert to the target display through the appropriate color management pipeline. Simply dividing codes by 1023 or 4095 gives incorrect brightness.
 
-```c
-tc_image_probe(file, &info);                       /* header-only probe, zero pixel allocation */
-tc_image_validate(file, TC_IMG_VALIDATE_DEEP);     /* structure + streamed per-chunk CRC */
-tc_image_decode(file, planes);                     /* caller-provided planes, zero-copy */
-tc_image_query_capabilities(&caps);                /* capability negotiation */
-tc_image_derive_idsc(packet, &idsc);               /* derive a consistent description */
-tc_image_write(file, &idsc, planes, &meta_io);     /* deterministic atomic write */
-```
+### Why the curve travels with the file
 
-### 8.3 CLI (`toos`)
+These **10-bit anchors** from [section 16 of the specification](docs/image/topos_image_file_spec_v0.md) describe the mapping before TPIC quantization. The new curve assigns more codes to highlights from 2 to 16 at the cost of coarser steps above 256.
 
-```bash
-toos probe   image.toos                    # parse and print the image description
-toos verify  image.toos --deep             # structure + full CRC
-toos encode in.raw -o image.toos --width 1920 --height 1080 \
-            --pixel-format 1 --bit-depth 10 --tier 444-high
-toos benchmark image.toos --iters 20       # probe/validate/decode percentile timings
-```
+| Linear input | 0 | 1 | 2 | 4 | 8 | 16 | 64 | 256 | 65504 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Original | 161 | 700 | 784 | 837 | 873 | 900 | 938 | 961 | 1023 |
+| Highlights | 161 | 700 | 784 | 842 | 888 | 918 | 956 | 979 | 1023 |
 
-Without `--tier` the default is 422 Ultra (qm0 qp58, VLC + AQ/RDO); explicit parameters override the tier.
+A linear value of 64 maps to 938 on the original curve and 956 on the new one. The same code can therefore imply different brightness. Read flags per frame in a sequence assembled from multiple sources.
 
-### 8.4 Python
+### Alpha and transparent edges
 
-```python
-from topos_codec.topos_image_binding import ToposImageCodec   # release package; app repo: src.shared.codec.topos_image_binding
-img = ToposImageCodec()
-info = img.probe("image.toos")
-planes = img.decode("image.toos")            # zero-copy numpy
-```
+**Association and storage precision are independent.** `alpha_presence` distinguishes absent, straight and premultiplied alpha. `alpha_mode` describes coding. Integer images support lossless A16 or bounded precision with a declared error. In RAW the fourth plane contains blue samples.
 
-Application-side, `ToposImageSource` (single image) and `ToposImageSequence` implement the MediaSource protocol; pixel-format names and metadata keys are identical to the video pipeline.
+FLOAT optionally carries a full-resolution coverage plane. Values must be finite and in [0, 1]. The encoder preserves the rounded binary16 alpha bits exactly, bypasses color companding for alpha and leaves RGB association unchanged. Color remains lossy. When reducing straight-alpha images, weight by coverage to prevent hidden colors from leaking into edges.
 
-### 8.5 PNG Interchange
+<a id="tiers"></a>
 
-```bash
-python scripts/toos_tools.py decode image.toos -o image.png     # 16-bit PNG
-python scripts/toos_tools.py encode image.png -o image.toos \
-       --bit-depth 10 --image-profile 1
-```
+## 3. All 27 encoding presets
 
-YUV → PNG conversion is explicitly rejected (sRGB is never silently guessed), preventing color-semantic mistakes.
+Use the following IDs with `toos encode --tier`. Labels help people identify a preset. Decoders use the file headers. The 1080p size references in MB/frame come from the [preset manifest](docs/image/capability_manifest.json). Content, noise and transparency affect the actual size.
 
-## 9. Performance
+### Integers and floating point
 
-Release build, 1080p photographic material (ADR-I010 protocol):
+| Preset ID | Samples | Bits | QM | QP | Reference MB/frame |
+| --- | --- | --- | --- | --- | --- |
+| `422-low` | YUV 4:2:2 | 10 | 3 | 63 | 1.08 |
+| `422-medium` | YUV 4:2:2 | 10 | 1 | 61 | 1.29 |
+| `422-high` | YUV 4:2:2 | 10 | 1 | 58 | 1.71 |
+| `422-ultra` | YUV 4:2:2 | 10 | 0 | 58 | 2.86 |
+| `444-high` | GBR | 10 | 1 | 63 | 1.30 |
+| `444-ultra` | GBR | 10 | 0 | 58 | 3.40 |
+| `float-proxy` | FLOAT | 10 | 0 | 76 | 0.50 |
+| `float-lt` | FLOAT | 10 | 0 | 72 | 0.96 |
+| `float-standard` | FLOAT | 12 | 0 | 72 | 1.58 |
+| `float-hq` | FLOAT | 12 | 0 | 67 | 2.46 |
+| `float-xq` | FLOAT | 12 | 0 | 64 | 3.03 |
+| `float-low` | HALF | 16 | 0 | 82 | 0.38 |
+| `float-medium` | HALF | 16 | 0 | 72 | 0.99 |
+| `float-high` | HALF | 16 | 0 | 58 | 4.45 |
+| `float-ultra` | HALF | 16 | 0 | 44 | 5.75 |
 
-| Metric | Value |
+For ordinary integer input, omitting the tier selects `422-ultra`. QM identifies the quantization matrix. For example, `422-high` and `422-ultra` share QP 58 but use different matrices, so QP alone cannot rank them. Both 444 presets use 10 bits. For 12-bit integer GBR, configure Image XQ explicitly.
+
+### RAW
+
+Each row covers two CLI presets. The 12-bit path uses LOG0 and the 16-bit path uses linear samples. Input consists of four little-endian uint16 planes in R, Gr, Gb and B order. Parse the camera file and separate its Bayer phases before encoding.
+
+| Ratio | LOG0 · 12-bit | QP | Linear · 16-bit | QP | Nominal MB/frame |
+| --- | --- | --- | --- | --- | --- |
+| 2:1 | `raw12-2` | 45 | `raw16-2` | 51 | 2.07 |
+| 4:1 | `raw12-4` | 59 | `raw16-4` | 72 | 1.04 |
+| 6:1 | `raw12-6` | 64 | `raw16-6` | 76 | 0.69 |
+| 8:1 | `raw12-8` | 66 | `raw16-8` | 78 | 0.52 |
+| 12:1 | `raw12-12` | 68 | `raw16-12` | 80 | 0.35 |
+| 16:1 | `raw12-16` | 70 | `raw16-16` | 82 | 0.26 |
+
+The ratio is a quality label. A 1920 × 1080 single-channel Bayer frame stored in 16-bit words occupies 4,147,200 bytes. A nominal 4:1 ratio gives about 1.04 MB/frame. Actual output depends on content. Even the 16-bit RAW presets can introduce quantization error.
+
+<a id="format"></a>
+
+## 4. File structure and sequences
+
+| Layer | Reader and writer responsibilities |
 | --- | --- |
-| Encode (in-process, conservative bounds) | 16–33 ms/frame |
-| Decode (V2 VLC) | ≈ 13.9 ms/frame |
-| Reference: PNG 8-bit decode | 31.5 ms (16-bit 56 ms) — **toos decodes 2.3× faster** |
-| Per-sequence size (post VLC default) | 12.3 → 3.28 MB/frame (−73%), 1.6× PNG 8-bit (≈ 1.2× at the qp61 tier) |
-| probe (header-only) | ≈ 0.017 ms |
+| Preamble and directory | 64-byte preamble, 32 bytes per directory entry, big-endian envelope integers. Identify files by the `TPIM` magic |
+| `IDSC` | Required 128-byte descriptor with dimensions, sample domain, depth, color and alpha semantics |
+| `PIXL` | One required TPIC intra packet, checked against IDSC. Maximum 256 MiB |
+| Optional chunks | `ICCP`, `OCIO`, `EXIF`, `XMP`, `THMB` and `HASH`. `TMET` can name the tier and `TRWM` can carry RAW development data |
+| Limits | 16,384 pixels per dimension, up to 64 chunks. A noisy image may hit the packet limit first. No multi-image files, tiled ROI or mipmaps |
 
-Envelope overhead is ≈2% (4K) to 8% (1080p) of whole-image decode; plain pread already reaches ≈ 2.4 GB/s, so mmap stays off.
+**Verify in stages.** `probe` reads the description. `verify` checks structure and chunk CRCs. `verify --deep` additionally reads the entire PIXL payload and probes the packet structure. For delivery QC, also decode the pixels and inspect color, alpha and error status. Readers reject unknown critical chunks.
 
-## 10. Completeness and Boundaries (V1 Preview, stated honestly)
+**A sequence consists of separate files.** Applications can use `ToposImageSequenceEncoder` to write successive frames. Write a temporary file in the destination directory, validate it and then replace the target. The C function `tc_image_write` sends bytes to callbacks. The caller manages file replacement. The sequence layer manages numbering, frame rate and missing frames. Share the frame range, playback rate and working color space with the sequence.
 
-- **Done**: TPIM parser/writer + security infrastructure, GBR 10-bit, 12-bit + metadata, full ABI + CLI + atomic write + PNG interchange, first performance measurements. Gates: unit tests + ASan/UBSan + fuzz + 38-symbol ABI pinning + 5 image golden vectors + 68 image pytest cases, with zero regression on the video golden suite.
-- **Delivered with deferrals**: three application wiring points (export / thumbnails / import probing), UI/playback integration, Windows/Linux builds and ABI smoke, 1000+ frame stress, OIIO plugin round-trip acceptance (source delivered, awaiting an SDK environment).
-- **Explicitly out of scope**: Nuke / Photoshop / After Effects plug-ins (separate future projects).
-- **Open risks (title-level)**: high-entropy 8K RGBA approaching the 256 MiB packet cap; upstream codec evolution vs image golden vectors (covered by the golden gate).
+<a id="example"></a>
 
-## 11. Licensing
+## 5. Compare the five FLOAT tiers
 
-Released together with Topos Video Codec under the **Apache License 2.0** (see `LICENSE`). The image layer shares the library and the license.
+These commands use Bash on macOS or Linux. Start at the repository root with a C11 compiler, CMake and Python 3.10 or later. The example uses a virtual environment and the local build. Multi-configuration generators may place executables in a `Release` subdirectory.
 
-**Trademarks**: PNG and TIFF are the names of their respective public formats; OpenEXR and OpenImageIO are the names of their respective projects. Those names appear here solely for factual interoperability and comparison.
+```bash
+cmake -S native -B build/release -DCMAKE_BUILD_TYPE=Release -DTOPOS_ENABLE_TESTS=ON
+cmake --build build/release --parallel
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -e '.[preview]'
+export PATH="$PWD/build/release:$PATH"
+unset TOPOS_CODEC_LIB
+cd "$(mktemp -d)" || exit 1
+```
 
-## 12. Specification Index
+This example creates a **1024 × 256 scene-linear test pattern** in a temporary directory. Green and blue use gradients in different directions. Red switches between them every 16 pixels to form hard edges. The pattern contains negative values and highlights above 1, without alpha. All five tiers receive identical little-endian binary16 planes in G, B, R order.
 
-| Document | Contents |
-| --- | --- |
-| `docs/topos_image_file_spec_v0.md` | TPIM file format specification (v0 frozen) |
-| `docs/SDK.md` | integration guide |
-| `docs/capability_manifest.json` | machine-readable capability manifest (color modes / tiers) |
-| `docs/ADR-I001…I011` | all image-layer architecture decision records |
-| `docs/benchmark_protocol.md` | performance measurement protocol |
+```bash
+python3 - <<'PY'
+from pathlib import Path
+from subprocess import run
+
+import numpy as np
+from topos_codec import ToposImageCodec
+
+x = np.linspace(-0.5, 8, 1024, dtype=np.float32)
+y = np.linspace(0, 1, 256, dtype=np.float32)[:, None]
+g = x + y
+b = 8 * y + 0.25 * x
+r = np.where((np.arange(1024) // 16) % 2, g, b)
+src = np.stack([g, b, r]).astype("<f2")
+src.tofile("ramp.raw")
+codec = ToposImageCodec()
+for name in ("proxy", "lt", "standard", "hq", "xq"):
+    tier = "float-" + name
+    path = Path(tier + ".toos")
+    run(["toos", "encode", "ramp.raw", "-o", str(path), "--width", "1024",
+         "--height", "256", "--tier", tier], check=True)
+    planes, info, _ = codec.decode_float(str(path))
+    diff = np.abs(np.stack(planes).astype(np.float64) - src)
+    print(tier, path.stat().st_size, f"{diff.mean():.5f}", f"{diff.max():.5f}")
+PY
+```
+
+### Measured file sizes and errors
+
+| Preset | File bytes | Mean absolute error | Max absolute error |
+| --- | --- | --- | --- |
+| `float-proxy` | 10,800 | 0.04404 | 0.33594 |
+| `float-lt` | 15,224 | 0.03151 | 0.32812 |
+| `float-standard` | 22,078 | 0.01727 | 0.19531 |
+| `float-hq` | 34,111 | 0.00973 | 0.10156 |
+| `float-xq` | 43,776 | 0.00793 | 0.09375 |
+
+Errors are in linear-light units. The calculation promotes decoded and original binary16 values to double precision and reduces absolute differences across all three channels. Sizes include the TPIM envelope. These measurements used this revision's Release build on macOS x86_64.
+
+On this pattern, HQ used about 55% more space than Standard and reduced mean absolute error by about 44%. XQ reduced error further. Gradients and regular stripes compress easily. Film grain, varying coverage and large bright areas can change the result. Compare edges and highlights on actual shots after an exposure adjustment before choosing a production tier.
+
+### Inspect and preview
+
+```bash
+toos probe float-hq.toos
+toos verify float-hq.toos --deep
+toos benchmark float-hq.toos --iters 20
+```
+
+Look for `image_profile=5`, `sample_kind=2`, `float_curve=highlights` and 12-bit color codes. The benchmark reports hot-cache probe, validation and decode-plus-inverse times separately. It excludes the display transform and presentation.
+
+```bash
+python3 - <<'PY'
+from topos_codec import ToposImageCodec
+
+planes, info, metadata = ToposImageCodec().decode_float(
+    "float-hq.toos", target_size=(512, 128)
+)
+green, blue, red = planes[:3]
+assert info.image_profile == 5 and info.sample_kind == 2
+assert green.shape == (128, 512)
+print(green.dtype, float(green.min()), float(green.max()))
+PY
+```
+
+<a id="api"></a>
+
+## 6. Integration and compatibility
+
+- **Versioning.** The library, TPIM files and the two ABIs have separate versions. Current files use TPIM 1.0. Image structures use `TOPOS_IMAGE_ABI_VERSION = 1`. Shared `topos_plane_view` and `topos_frame_output` structures use `TOPOS_CODEC_ABI_VERSION = 2`. Check bit 5 in the `profiles_mask` returned by `tc_image_query_capabilities` and verify the required functions are present.
+- **Integers and HALF.** Use Python `decode()` for integer images. For HALF, use `decode_float()` or invert the monotonic mapping in C with `tc_image_codes_to_half`. The HALF presets also apply lossy quantization.
+- **Full-resolution FLOAT.** Call `tc_image_probe` on the same input, prepare a decoder and output planes, then call `tc_image_decode_float_prepared`. If reading raw codes with `tc_image_decode`, pass the file's IDSC flags to `tc_image_float_planes_to_half_ex`. The fourth plane already holds binary16 bits.
+- **FLOAT previews.** Eligible unfiltered slice packets support exact 1/2, 1/4 and 1/8 reductions with `tc_image_decode_float_preview_prepared`. On `TC_ERR_UNSUPPORTED_PROFILE`, decode fully to linear light and use area resampling. The Python `preview` extra provides OpenCV for software resizing.
+
+## Specifications and validation
+
+[Image SDK](docs/image/SDK.md) · [File specification](docs/image/topos_image_file_spec_v0.md) · [C header](native/include/topos_image.h) · [Mapping tests](native/tests/unit/test_float_map.c) · [CLI conformance](native/tests/conformance/image_float_cli.cmake) · [Python round trips](python/tests/test_float_image.py)
 
 ---
 
-*Topos Image · Copyright (c) 2026 Topos Color project authors · Apache License 2.0*
+Copyright © 2026 Topos Color project authors · [Apache License 2.0](LICENSE) · [NOTICE](NOTICE)

@@ -9,15 +9,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-REPO = Path(__file__).resolve().parents[2]
-# Unix 单配置惯例 build/release/ 直达；VS 多配置生成器在工具链命名目录的
-# Release/ 子目录（与 test_v8_encode 的 topos_inspect 发现同策略）
-_CLI_CANDIDATES = [
-    REPO / ("native/build/release/toos"
-            + (".exe" if sys.platform == "win32" else "")),
-    *sorted((REPO / "native/build").glob("*/Release/toos.exe")),
-]
-CLI = next((p for p in _CLI_CANDIDATES if p.is_file()), _CLI_CANDIDATES[0])
+from topos_codec.topos_binding import resolve_topos_codec_library
+
+resolved = resolve_topos_codec_library()
+CLI = Path(resolved.library_path or ".").parent / ("toos.exe" if sys.platform == "win32" else "toos")
 
 
 def test_cli_float_tier_rejects_inf_without_output(tmp_path: Path) -> None:

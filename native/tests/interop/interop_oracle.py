@@ -38,8 +38,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-ROOT = Path(__file__).resolve().parents[4]
-sys.path.insert(0, str(ROOT))
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "python"))
 
 U32 = ">I"
 U64 = ">Q"
@@ -347,7 +347,7 @@ def make_standard_vfr(lib: Optional[str], out: Path) -> Tuple[List[int], List[in
         os.environ["TOPOS_CODEC_LIB"] = lib
     import ctypes  # noqa: PLC0415
 
-    from src.shared.codec.topos_binding import (  # noqa: PLC0415
+    from topos_codec.topos_binding import (  # noqa: PLC0415
         ToposCodec, ToposMuxFile, _CFrameConfig,
     )
 
@@ -404,7 +404,7 @@ def main() -> int:
     if not default_lib.exists():
         default_lib = here.parents[1] / "build" / "debug" / (
             "libtopos_codec.dylib" if sys.platform == "darwin" else "libtopos_codec.so")
-    ap.add_argument("--lib", default=str(default_lib))
+    ap.add_argument("--lib", default=os.environ.get("TOPOS_CODEC_LIB") or (str(default_lib) if default_lib.is_file() else None))
     ap.add_argument("--encoder-cli", default="")
     ap.add_argument("--ffprobe", default=shutil.which("ffprobe") or "")
     ap.add_argument("--work", default=tempfile.mkdtemp(prefix="topos_interop_"))
@@ -427,7 +427,7 @@ def main() -> int:
     # fixture 3：CLI 产 faststart（CFR，dur=1）
     if args.encoder_cli and Path(args.encoder_cli).exists():
         raw = work / "fs.raw"
-        rawgen = Path(args.encoder_cli).parent / "topos_rawgen"
+        rawgen = Path(args.encoder_cli).with_name("topos_rawgen" + Path(args.encoder_cli).suffix)
         if rawgen.exists():
             subprocess.run([str(rawgen), "--width", "96", "--height", "64",
                             "--frames", "4", "--kind", "2", "--out", str(raw)],

@@ -148,3 +148,54 @@ int32_t tc_convert_yuv444_to_422(
     (void)tc_parallel_for(jobs, count, workers);
     return TC_OK;
 }
+
+static void widen_plane(const uint8_t* src, uint16_t* dst, size_t samples)
+{
+    for (size_t x = 0; x < samples; ++x) {
+        dst[x] = (uint16_t)(4u * src[x]);
+    }
+}
+
+static void upsample_chroma(const uint8_t* src, uint16_t* dst,
+                            size_t width, size_t height)
+{
+    widen_plane(src, dst, width);
+    for (size_t y = 1; y < height; ++y) {
+        const uint8_t* top = src + (y - 1u) * width;
+        const uint8_t* bottom = top + width;
+        uint16_t* odd = dst + (2u * y - 1u) * width;
+        uint16_t* even = odd + width;
+        for (size_t x = 0; x < width; ++x) {
+            /* Quarter-sample weights cancel the divisor when widening by 4. */
+            odd[x] = (uint16_t)(3u * top[x] + bottom[x]);
+            even[x] = (uint16_t)(top[x] + 3u * bottom[x]);
+        }
+    }
+    widen_plane(src + (height - 1u) * width, dst + (2u * height - 1u) * width, width);
+}
+
+int32_t tc_convert_yuv420p8_to_422p10(
+    uint32_t width, uint32_t height, const uint8_t* const src[3],
+    uint16_t* const dst[3])
+{
+    if (width == 0u || height == 0u || width % 2u || height % 2u
+            || width > TC_PLANAR_MAX_DIM || height > TC_PLANAR_MAX_DIM
+            || src == NULL || dst == NULL || src[0] == NULL || src[1] == NULL
+            || src[2] == NULL || dst[0] == NULL || dst[1] == NULL || dst[2] == NULL) {
+        tc_set_error(TC_ERR_INVALID_ARGUMENT, "planar 420p8->422p10: invalid buffers or dimensions");
+        return TC_ERR_INVALID_ARGUMENT;
+    }
+
+#if defined(__x86_64__) || defined(_M_X64)
+    if (tc_cvt_have_avx2()) {
+        tc_widen_yuv8_avx2(src[0], dst[0], (size_t)width * height);
+        tc_upsample_chroma8_avx2(src[1], dst[1], width / 2u, height / 2u);
+        tc_upsample_chroma8_avx2(src[2], dst[2], width / 2u, height / 2u);
+        return TC_OK;
+    }
+#endif
+    widen_plane(src[0], dst[0], (size_t)width * height);
+    upsample_chroma(src[1], dst[1], width / 2u, height / 2u);
+    upsample_chroma(src[2], dst[2], width / 2u, height / 2u);
+    return TC_OK;
+}

@@ -9,7 +9,7 @@ if(TOPOS_BUILD_OIIO_PLUGIN)
   endif()
 
   add_library(topos.imageio MODULE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../plugins/oiio_topos/topos_imageio.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../plugins/External/oiio_topos/topos_imageio.cpp)
   target_include_directories(topos.imageio PRIVATE
     ${OpenImageIO_INCLUDE_DIRS}
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
